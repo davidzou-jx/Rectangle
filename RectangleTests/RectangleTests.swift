@@ -1094,6 +1094,46 @@ class SpaceOperationCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.begin())
     }
 
+    func testMissionControlAllowanceBelongsOnlyToTheExplicitSwitchLease() throws {
+        let coordinator = SpaceOperationCoordinator(environmentIsSafe: { false }, workspaceNotificationCenter: NotificationCenter())
+        XCTAssertNil(coordinator.begin())
+        XCTAssertNil(coordinator.beginSwitch(currentState: ["A": 10]))
+        var operation: SpaceOperationCoordinator.Operation? = try XCTUnwrap(
+            coordinator.beginSwitch(currentState: ["A": 10], allowingMissionControl: true))
+        XCTAssertTrue(coordinator.canContinue)
+        XCTAssertTrue(coordinator.begin(continuing: operation) === operation)
+        XCTAssertNil(coordinator.begin())
+        XCTAssertNil(coordinator.beginSwitch(currentState: ["A": 10], allowingMissionControl: true))
+        operation = nil
+        XCTAssertFalse(coordinator.canContinue)
+        XCTAssertNil(coordinator.begin())
+        XCTAssertNil(coordinator.beginSwitch(currentState: ["A": 10]))
+    }
+
+    func testMissionControlSwitchAllowanceStillHonorsSleepSessionAndDisplayInterruptions() throws {
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
+                     NSApplication.didChangeScreenParametersNotification] {
+            let center = NotificationCenter()
+            let coordinator = SpaceOperationCoordinator(environmentIsSafe: { false },
+                workspaceNotificationCenter: center, notificationCenter: center)
+            let operation = try XCTUnwrap(coordinator.beginSwitch(currentState: ["A": 10], allowingMissionControl: true))
+            center.post(name: name, object: nil)
+            XCTAssertFalse(coordinator.canContinue)
+            XCTAssertNil(coordinator.begin(continuing: operation))
+            XCTAssertNil(coordinator.beginSwitch(currentState: ["A": 10], allowingMissionControl: true))
+        }
+    }
+
+    func testMissionControlSwitchesStillWaitForUnverifiedNativeChanges() {
+        var now: TimeInterval = 1
+        let center = NotificationCenter()
+        let coordinator = SpaceOperationCoordinator(environmentIsSafe: { false }, clock: { now }, workspaceNotificationCenter: center)
+        center.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        XCTAssertNil(coordinator.beginSwitch(currentState: ["A": 10], allowingMissionControl: true))
+        now += 0.16
+        XCTAssertNotNil(coordinator.beginSwitch(currentState: ["A": 10], allowingMissionControl: true))
+    }
+
     func testNativeSpaceChangesHaveASettlingPeriod() {
         var now: TimeInterval = 1
         let notifications = NotificationCenter()
@@ -11481,6 +11521,7 @@ class SpaceSwitchManagerTests: XCTestCase {
         let notifications = NotificationCenter()
         let input = Input(), directInput = Input(), gestureInput = Input()
         var safe = true
+        var missionControl = false
         var authorized = true
         var mousePressed = false
         var selectedDisplay = "A"
@@ -11495,7 +11536,7 @@ class SpaceSwitchManagerTests: XCTestCase {
         var calls = [ManagedDisplaySpaceSwitch]()
         var phases = [SpaceGesturePhase]()
         var screen: NSScreen? // Direct tests never warp the real pointer.
-        lazy var coordinator = SpaceOperationCoordinator(environmentIsSafe: { [unowned self] in self.safe },
+        lazy var coordinator = SpaceOperationCoordinator(environmentIsSafe: { [unowned self] in self.safe && !self.missionControl },
                                                           clock: { [unowned self] in self.scheduler.now },
                                                           workspaceNotificationCenter: notifications)
         lazy var activation = Activation(self)
@@ -11517,7 +11558,8 @@ class SpaceSwitchManagerTests: XCTestCase {
                                accessibilityAuthorized: { [unowned self] in self.authorized },
                                mousePressed: { [unowned self] in self.mousePressed },
                                inputMonitor: input, directInputMonitor: directInput, gestureInputMonitor: gestureInput,
-                               eventPoster: poster, workspaceNotificationCenter: notifications)
+                               eventPoster: poster, workspaceNotificationCenter: notifications,
+                               missionControlActive: { [unowned self] in self.missionControl })
         }
         func notify() { notifications.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil) }
     }
@@ -11741,7 +11783,7 @@ class SpaceSwitchManagerTests: XCTestCase {
         withExtendedLifetime(move) {}
     }
 
-    func testMissionControlDraggingAndMalformedTopologyDoNotSubmit() {
+    func testUnsafeEnvironmentDraggingAndMalformedTopologyDoNotSubmit() {
         for scenario in 0..<4 {
             let f = Fixture()
             f.safe = scenario != 0
@@ -11759,9 +11801,118 @@ class SpaceSwitchManagerTests: XCTestCase {
         let f = Fixture(), manager = f.makeManager()
         press(manager)
         press(manager)
-        f.safe = false
+        f.missionControl = true
         f.scheduler.drain()
         XCTAssertEqual(f.calls.count, 1)
+        XCTAssertFalse(manager.isSpaceActionInProgress)
+    }
+
+    func testRelativeCommandsUseDockGesturesInMissionControlInBothDirections() throws {
+        for (action, source, destination) in [(WindowAction.switchNextSpace, UInt64(10), UInt64(20)),
+                                              (.switchPrevSpace, UInt64(20), UInt64(10))] {
+            let f = Fixture()
+            f.missionControl = true
+            f.visible = false // The overview can keep windows from other desktops visible.
+            f.current["A"] = source
+            f.screen = try cursorScreen()
+            let manager = f.makeManager()
+            press(manager, action)
+            XCTAssertTrue(manager.isSpaceActionInProgress)
+            XCTAssertTrue(f.calls.isEmpty, "Overview navigation must not submit direct Show/Hide operations")
+            f.scheduler.drain()
+            XCTAssertEqual(f.phases, [.began, .changed, .ended])
+            XCTAssertEqual(f.current["A"], destination)
+            XCTAssertFalse(manager.isSpaceActionInProgress)
+            XCTAssertNil(f.coordinator.begin(), "Window moves remain blocked after the switch")
+        }
+    }
+
+    func testMissionControlRelativeBurstsCoalesceAndClampAtSpaceBoundaries() throws {
+        let f = Fixture()
+        f.missionControl = true
+        f.screen = try cursorScreen()
+        let manager = f.makeManager()
+        press(manager)
+        for _ in 0..<100 { press(manager) }
+        f.scheduler.drain()
+        XCTAssertEqual(f.current["A"], 30)
+        XCTAssertEqual(f.phases, [.began, .changed, .ended, .began, .changed, .ended])
+        press(manager) // Already at the last Space.
+        XCTAssertFalse(manager.isSpaceActionInProgress)
+        XCTAssertEqual(f.phases.count, 6)
+        press(manager, .switchPrevSpace)
+        f.scheduler.drain()
+        XCTAssertEqual(f.current["A"], 20)
+        XCTAssertEqual(f.phases.count, 9)
+        XCTAssertTrue(f.calls.isEmpty)
+    }
+
+    func testMissionControlNavigationIncludesFullScreenSpaces() throws {
+        let f = Fixture()
+        f.missionControl = true
+        f.order[0].1[1] = (20, 4)
+        f.screen = try cursorScreen()
+        let manager = f.makeManager()
+        press(manager)
+        f.scheduler.drain()
+        press(manager)
+        f.scheduler.drain()
+        XCTAssertEqual(f.current["A"], 30)
+        XCTAssertEqual(f.phases.count, 6)
+        XCTAssertTrue(f.calls.isEmpty)
+    }
+
+    func testMissionControlDoesNotEnableNumberedSwitchesOrWindowMoves() {
+        let f = Fixture()
+        f.missionControl = true
+        let manager = f.makeManager()
+        press(manager, .switchSpaceTwo)
+        XCTAssertFalse(manager.execute(parameters: ExecutionParameters(.nextSpace)))
+        XCTAssertNil(f.coordinator.begin())
+        XCTAssertTrue(f.calls.isEmpty)
+        XCTAssertTrue(f.phases.isEmpty)
+        XCTAssertFalse(manager.isSpaceActionInProgress)
+    }
+
+    func testMissionControlNavigationStillRejectsDraggingAndMissingPermission() throws {
+        for dragging in [true, false] {
+            let f = Fixture()
+            f.missionControl = true
+            f.mousePressed = dragging
+            f.authorized = dragging
+            f.screen = try cursorScreen()
+            let manager = f.makeManager()
+            press(manager)
+            XCTAssertTrue(f.calls.isEmpty)
+            XCTAssertTrue(f.phases.isEmpty)
+            XCTAssertFalse(manager.isSpaceActionInProgress)
+        }
+    }
+
+    func testMissionControlCannotBorrowAnExistingWindowMoveLease() throws {
+        let f = Fixture()
+        let move = try XCTUnwrap(f.coordinator.begin())
+        f.missionControl = true
+        f.screen = try cursorScreen()
+        let manager = f.makeManager()
+        press(manager)
+        XCTAssertTrue(f.calls.isEmpty)
+        XCTAssertTrue(f.phases.isEmpty)
+        XCTAssertFalse(manager.isSpaceActionInProgress)
+        withExtendedLifetime(move) {}
+    }
+
+    func testSleepStillCancelsQueuedMissionControlNavigation() throws {
+        let f = Fixture()
+        f.missionControl = true
+        f.screen = try cursorScreen()
+        let manager = f.makeManager()
+        press(manager)
+        press(manager)
+        f.notifications.post(name: NSWorkspace.willSleepNotification, object: nil)
+        f.scheduler.drain()
+        XCTAssertTrue(f.calls.isEmpty)
+        XCTAssertEqual(f.phases, [.began, .ended])
         XCTAssertFalse(manager.isSpaceActionInProgress)
     }
 

@@ -57,6 +57,7 @@ final class SpaceSwitchManager: SpaceActionExecuting {
     private let scheduler: SpaceMoveScheduler
     private let clock: () -> TimeInterval
     private let mousePressed: () -> Bool
+    private let missionControlActive: () -> Bool
     private let inputMonitor: SpacePhysicalInputMonitoring
     private let workspaceNotificationCenter: NotificationCenter
     private var spaceObserver: NSObjectProtocol?
@@ -72,6 +73,7 @@ final class SpaceSwitchManager: SpaceActionExecuting {
     private var deadline: TimeInterval = 0
     private var pollScheduled = false
     private var executionID: UInt64 = 0
+    private var missionControlSwitch = false
 
     var isSpaceActionInProgress: Bool { operation != nil }
 
@@ -100,7 +102,8 @@ final class SpaceSwitchManager: SpaceActionExecuting {
          directInputMonitor: SpacePhysicalInputMonitoring = SpacePhysicalInputMonitor(ignoringEvent: SpaceSwitchShortcutPolicy.shared.matches),
          gestureInputMonitor: SpacePhysicalInputMonitoring = SpacePhysicalInputMonitor(ignoringEvent: SpaceSwitchShortcutPolicy.shared.matches),
          eventPoster: DisplaySpaceSwitchEventPosting = CoreGraphicsDisplaySpaceSwitchEventPoster(),
-         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter) {
+         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         missionControlActive: @escaping () -> Bool = { WindowAnimationInterruptionPolicy.missionControlActive }) {
         self.activation = activation
         self.coordinator = coordinator
         self.topologyProvider = topologyProvider
@@ -109,6 +112,7 @@ final class SpaceSwitchManager: SpaceActionExecuting {
         self.scheduler = scheduler
         self.clock = clock
         self.mousePressed = mousePressed
+        self.missionControlActive = missionControlActive
         self.inputMonitor = inputMonitor
         self.workspaceNotificationCenter = workspaceNotificationCenter
         directSwitcher = NumberedSpaceSwitcher(
@@ -145,9 +149,12 @@ final class SpaceSwitchManager: SpaceActionExecuting {
         let direction = SpaceDirection(switchAction: parameters.action)
         let number = parameters.action.desktopNumber
         guard direction != nil || number != nil else { return false }
-        guard coordinator.canContinue, !mousePressed(), !interrupted,
+        guard (operation == nil || coordinator.canContinue), !mousePressed(), !interrupted,
               let raw = topologyProvider(), let displays = Self.parse(raw) else { cancel(); return true }
         if operation != nil, !owns(displays) { cancel(); return true }
+        let inMissionControl = missionControlActive()
+        // Only standalone relative navigation gets the overview-specific lease.
+        guard direction != nil || (!inMissionControl && !missionControlSwitch) else { return true }
 
         let intent: Intent
         if let number {
@@ -170,8 +177,9 @@ final class SpaceSwitchManager: SpaceActionExecuting {
 
         if operation == nil {
             let state = Self.state(displays)
-            guard let operation = coordinator.beginSwitch(currentState: state) else { return true }
+            guard let operation = coordinator.beginSwitch(currentState: state, allowingMissionControl: inMissionControl) else { return true }
             self.operation = operation
+            missionControlSwitch = inMissionControl
             expectedState = state
             expectedLayout = Self.layout(displays)
             executionID &+= 1
@@ -198,7 +206,8 @@ final class SpaceSwitchManager: SpaceActionExecuting {
               let destinationIndex = display.spaces.firstIndex(where: { $0.id == intent.destination })
         else { finish(verified: false); return }
         if sourceIndex == destinationIndex { advance(); return }
-        let direct = activation.isAvailable && display.spaces[sourceIndex].type == 0
+        // Dock owns overview navigation; direct Show/Hide operations bypass that UI.
+        let direct = !missionControlSwitch && activation.isAvailable && display.spaces[sourceIndex].type == 0
             && display.spaces[destinationIndex].type == 0
         // Numbered commands keep their existing direct-API requirement. Relative
         // full-screen transitions use the proven gesture path, even on macOS 27.
@@ -245,8 +254,10 @@ final class SpaceSwitchManager: SpaceActionExecuting {
         let now = clock()
         // Older systems may lack the visibility reader. Preserve their gesture
         // fallback with stable exact-ID checks; never relax direct verification.
+        // Mission Control can expose windows from other desktops; its Dock gesture
+        // is confirmed by the selected Space ID, not the direct-API visibility test.
         if Self.state(displays)[active.target.displayIdentifier] == active.target.destinationID,
-           activation.destinationIsVisible(active.target) != false {
+           missionControlSwitch || activation.destinationIsVisible(active.target) != false {
             if lastSampleTime.map({ now - $0 >= 0.01 - 0.000001 }) ?? true {
                 stableSamples += 1
                 lastSampleTime = now
@@ -300,6 +311,7 @@ final class SpaceSwitchManager: SpaceActionExecuting {
             coordinator.invalidateVerifiedSwitch()
         }
         operation = nil
+        missionControlSwitch = false
         pending.removeAll()
         active = nil
         interrupted = false

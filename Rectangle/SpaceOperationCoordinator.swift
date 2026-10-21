@@ -6,7 +6,10 @@ final class SpaceOperationCoordinator {
     static let shared = SpaceOperationCoordinator()
 
     final class Operation {
-        fileprivate init() {}
+        fileprivate let allowsMissionControl: Bool
+        fileprivate init(allowsMissionControl: Bool = false) {
+            self.allowsMissionControl = allowsMissionControl
+        }
         fileprivate var cancelled = false
     }
 
@@ -57,7 +60,10 @@ final class SpaceOperationCoordinator {
     }
 
     var isOperationInProgress: Bool { activeOperation != nil }
-    var canContinue: Bool { sessionActive && awake && activeOperation?.cancelled != true && environmentIsSafe() }
+    var canContinue: Bool {
+        sessionActive && awake && activeOperation?.cancelled != true
+            && (activeOperation?.allowsMissionControl == true || environmentIsSafe())
+    }
 
     private func interrupt() {
         activeOperation?.cancelled = true
@@ -66,12 +72,17 @@ final class SpaceOperationCoordinator {
     }
 
     func begin(continuing operation: Operation? = nil) -> Operation? {
-        guard canContinue else {
+        if let operation {
+            guard canContinue, activeOperation === operation else { return nil }
+            return operation
+        }
+        return startOperation()
+    }
+
+    private func startOperation(allowingMissionControl: Bool = false, bypassingQuietPeriod: Bool = false) -> Operation? {
+        guard sessionActive, awake, allowingMissionControl || environmentIsSafe() else {
             Logger.log("Ignoring Space action while the session or window environment is unavailable")
             return nil
-        }
-        if let operation {
-            return activeOperation === operation ? operation : nil
         }
         guard activeOperation == nil else {
             Logger.log("Ignoring Space action while another Space operation is in progress")
@@ -79,11 +90,11 @@ final class SpaceOperationCoordinator {
         }
         // This also covers native Space changes. SkyLight's animation query
         // does not reliably report transitions on supported macOS versions.
-        if let lastSpaceChange, clock() - lastSpaceChange < quietPeriod {
+        if !bypassingQuietPeriod, let lastSpaceChange, clock() - lastSpaceChange < quietPeriod {
             Logger.log("Ignoring Space action while a Space change is settling")
             return nil
         }
-        let operation = Operation()
+        let operation = Operation(allowsMissionControl: allowingMissionControl)
         activeOperation = operation
         invalidateVerifiedSwitch()
         return operation
@@ -91,16 +102,10 @@ final class SpaceOperationCoordinator {
 
     // Only switch-only callers can reuse a recently verified topology. Window
     // moves still use begin(), including its protection around native changes.
-    func beginSwitch(currentState: [String: UInt64]) -> Operation? {
-        guard canContinue, activeOperation == nil else { return nil }
-        if verifiedSwitchState == currentState, let verifiedSwitchTime,
-           clock() - verifiedSwitchTime < quietPeriod * 2 {
-            let operation = Operation()
-            activeOperation = operation
-            invalidateVerifiedSwitch()
-            return operation
-        }
-        return begin()
+    func beginSwitch(currentState: [String: UInt64], allowingMissionControl: Bool = false) -> Operation? {
+        let recentlyVerified = verifiedSwitchState == currentState
+            && verifiedSwitchTime.map { clock() - $0 < quietPeriod * 2 } == true
+        return startOperation(allowingMissionControl: allowingMissionControl, bypassingQuietPeriod: recentlyVerified)
     }
 
     func verifiedSwitch(_ operation: Operation, currentState: [String: UInt64]) {
