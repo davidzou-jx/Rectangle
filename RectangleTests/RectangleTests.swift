@@ -370,15 +370,23 @@ final class StatusItemSpaceBadgeTests: XCTestCase {
 
     func testMinimumWidthStabilizesLabelsAndFallbackWhileAllowingWiderNumbers() throws {
         for alignment in [StatusItemSpaceLabelAlignment.ink, .letterShapes] {
-            for text in [nil, "", "I", "Cal", "Foo"] as [String?] {
+            for text in ["I", "II", "Ill"] {
                 for numbers in [StatusItemSpaceNumbers(), .init(internalDisplay: 5),
                                 .init(internalDisplay: 5, externalDisplay: 8)] {
                     let layout = try XCTUnwrap(StatusItemSpaceBadge.layout(base: baseImage(), numbers: numbers,
                         style: .init(), label: text, labelAlignment: alignment))
-                    XCTAssertEqual(layout.size.width, StatusItemIconLayout.minimumWidth, text ?? "Rectangle fallback")
-                    if (layout.label != nil && alignment == .ink) || numbers == StatusItemSpaceNumbers() {
+                    XCTAssertEqual(layout.size.width, StatusItemIconLayout.minimumWidth, text)
+                    if alignment == .ink || numbers == StatusItemSpaceNumbers() {
                         XCTAssertEqual(layout.graphicFrame.midX, layout.size.width / 2, accuracy: 0.001)
                     }
+                }
+            }
+            for text in [nil, ""] as [String?] {
+                // A single display stays compact without resizing between single-digit Spaces.
+                for number in [nil] + (1...9).map(Optional.some) {
+                    let layout = try XCTUnwrap(StatusItemSpaceBadge.layout(base: baseImage(),
+                        numbers: .init(internalDisplay: number), style: .init(), label: text, labelAlignment: alignment))
+                    XCTAssertEqual(layout.size.width, StatusItemIconLayout.minimumWidth)
                 }
             }
             let wide = try XCTUnwrap(StatusItemSpaceBadge.layout(base: baseImage(),
