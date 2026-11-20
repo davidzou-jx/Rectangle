@@ -108,7 +108,7 @@ defaults write com.knollsoft.Rectangle menuBarYabaiLabelAlignment -int 1 # 0: cu
 
 ## Change how Move to Space switches Spaces
 
-The Next Space and Previous Space actions move a window through SkyLight when its bridged operation is available. If that operation is unavailable, Rectangle uses a synthetic drag with a Dock swipe. On macOS 26.0 through 26.5, the drag fallback automatically uses the system keyboard shortcuts instead to avoid a WindowServer rendering bug. You can choose the fallback switching backend explicitly:
+The **Move to Next Space** and **Move to Previous Space** actions move a window through SkyLight when its bridged operation is available. If that operation is unavailable, Rectangle uses a synthetic drag with a Dock swipe. On macOS 26.0 through 26.5, the drag fallback automatically uses the system keyboard shortcuts instead to avoid a WindowServer rendering bug. You can choose the fallback switching backend explicitly:
 
 ```bash
 # 0: automatic, 1: Dock swipe, 2: system keyboard shortcut

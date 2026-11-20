@@ -262,7 +262,9 @@ enum WindowAction: Int, Codable {
     // Determines where separators should be used in the menu
     var firstInGroup: Bool {
         switch self {
-        case .leftHalf, .topLeft, .firstThird, .maximize, .almostMaximize, .nextDisplay, .nextSpace, .switchNextSpace, .moveLeft, .firstFourth, .topLeftSixth, .topLeftEighth, .topLeftNinth, .topLeftTwelfth, .topLeftSixteenth, .tileRows:
+        case .leftHalf, .topLeft, .firstThird, .maximize, .almostMaximize, .nextDisplay, .nextSpace, .switchNextSpace,
+             .switchSpaceOne, .moveSpaceOne, .moveLeft, .firstFourth, .topLeftSixth, .topLeftEighth, .topLeftNinth,
+             .topLeftTwelfth, .topLeftSixteenth, .tileRows:
             return true
         default:
             return false
@@ -489,15 +491,15 @@ enum WindowAction: Int, Codable {
         case .maximizeHeight:
             String(localized: "Maximize Height")
         case .previousDisplay:
-            String(localized: "Previous Display")
+            String(localized: "Previous Display", defaultValue: "Move to Previous Display")
         case .nextDisplay:
-            String(localized: "Next Display")
+            String(localized: "Next Display", defaultValue: "Move to Next Display")
         case .focusNextDisplay:
             String(localized: "Focus Next Display")
         case .nextSpace:
-            String(localized: "Next Space")
+            String(localized: "Move to Next Space")
         case .prevSpace:
-            String(localized: "Previous Space")
+            String(localized: "Move to Previous Space")
         case .switchNextSpace:
             String(localized: "Switch to Next Space")
         case .switchPrevSpace:
@@ -1131,6 +1133,8 @@ enum WindowAction: Int, Codable {
         case .topLeftTwelfth, .topCenterLeftTwelfth, .topCenterRightTwelfth, .topRightTwelfth, .middleLeftTwelfth, .middleCenterLeftTwelfth, .middleCenterRightTwelfth, .middleRightTwelfth, .bottomLeftTwelfth, .bottomCenterLeftTwelfth, .bottomCenterRightTwelfth, .bottomRightTwelfth: return .twelfths
         case .topLeftSixteenth, .topCenterLeftSixteenth, .topCenterRightSixteenth, .topRightSixteenth, .upperMiddleLeftSixteenth, .upperMiddleCenterLeftSixteenth, .upperMiddleCenterRightSixteenth, .upperMiddleRightSixteenth, .lowerMiddleLeftSixteenth, .lowerMiddleCenterLeftSixteenth, .lowerMiddleCenterRightSixteenth, .lowerMiddleRightSixteenth, .bottomLeftSixteenth, .bottomCenterLeftSixteenth, .bottomCenterRightSixteenth, .bottomRightSixteenth: return .sixteenths
         case .tileRows, .tileColumns: return .tiling
+        case _ where desktopNumber != nil: return .switchDesktop
+        case _ where moveDesktopNumber != nil: return .moveDesktop
         case .moveUp, .moveDown, .moveLeft, .moveRight: return .move
         case .almostMaximize, .maximizeHeight, .larger, .smaller, .largerWidth, .smallerWidth, .largerHeight, .smallerHeight: return .size
         default: return nil

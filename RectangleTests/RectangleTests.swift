@@ -1351,20 +1351,39 @@ class WindowActionMenuTests: XCTestCase {
         XCTAssertFalse(WindowAction.focusNextDisplay.isDragSnappable)
     }
 
-    func testSpaceActionsAreAvailableAsTopLevelCommands() {
+    func testDisplayAndSpaceActionsAreAvailableAsTopLevelCommands() {
         let menu = makeMenu(showAdditional: false, showAllActions: false)
         let itemsByAction = Dictionary(uniqueKeysWithValues: menu.items.compactMap { item in
             (item.representedObject as? WindowAction).map { ($0, item) }
         })
 
-        XCTAssertEqual(itemsByAction[.nextSpace]?.title, "Next Space")
-        XCTAssertEqual(itemsByAction[.prevSpace]?.title, "Previous Space")
+        XCTAssertEqual(itemsByAction[.nextDisplay]?.title, "Move to Next Display")
+        XCTAssertEqual(itemsByAction[.previousDisplay]?.title, "Move to Previous Display")
+        XCTAssertEqual(itemsByAction[.nextSpace]?.title, "Move to Next Space")
+        XCTAssertEqual(itemsByAction[.prevSpace]?.title, "Move to Previous Space")
         XCTAssertEqual(itemsByAction[.switchNextSpace]?.title, "Switch to Next Space")
         XCTAssertEqual(itemsByAction[.switchPrevSpace]?.title, "Switch to Previous Space")
         XCTAssertFalse(itemsByAction[.nextSpace]?.isHidden ?? true)
         XCTAssertFalse(itemsByAction[.prevSpace]?.isHidden ?? true)
         XCTAssertFalse(itemsByAction[.switchNextSpace]?.isHidden ?? true)
         XCTAssertFalse(itemsByAction[.switchPrevSpace]?.isHidden ?? true)
+    }
+
+    func testNumberedDesktopSubmenusAreVisibleOnlyWithExtraShortcuts() throws {
+        let groups = [
+            ("Switch to Desktop", WindowAction.numberedSpaceSwitches),
+            ("Move to Desktop", WindowAction.numberedSpaceMoves)
+        ]
+        for showAdditional in [false, true] {
+            let menu = makeMenu(showAdditional: showAdditional, showAllActions: false)
+            let topLevelActions = Set(menu.items.compactMap { $0.representedObject as? WindowAction })
+            for (title, actions) in groups {
+                let item = try XCTUnwrap(menu.item(withTitle: title))
+                XCTAssertEqual(item.isHidden, !showAdditional)
+                XCTAssertEqual(item.submenu?.items.compactMap { $0.representedObject as? WindowAction }, actions)
+                XCTAssertTrue(topLevelActions.isDisjoint(with: actions))
+            }
+        }
     }
 
     func testRowsAndColumnsShareOptionalSubmenu() throws {
@@ -1385,11 +1404,13 @@ class WindowActionMenuTests: XCTestCase {
         }
     }
 
-    func testShowAllActionsKeepsRowsAndColumnsFlat() {
+    func testShowAllActionsKeepsGroupedCommandsFlat() {
         let menu = makeMenu(showAdditional: false, showAllActions: true)
         let visibleActions = menu.items.filter { !$0.isHidden }.compactMap { $0.representedObject as? WindowAction }
         XCTAssertTrue(visibleActions.contains(.tileRows))
         XCTAssertTrue(visibleActions.contains(.tileColumns))
+        XCTAssertTrue(Set(WindowAction.numberedSpaceSwitches).isSubset(of: visibleActions))
+        XCTAssertTrue(Set(WindowAction.numberedSpaceMoves).isSubset(of: visibleActions))
         XCTAssertFalse(menu.items.contains { $0.submenu != nil })
     }
 

@@ -177,7 +177,7 @@ struct BehaviorSettingsView: View {
                         Toggle("Preserve maximize state when moving across displays", isOn: $viewModel.autoMaximize)
                         VStack(alignment: .leading, spacing: 2) {
                             Toggle("Switch to the destination Space after moving a window", isOn: $viewModel.followMovedWindowToSpace)
-                            Text("Applies to Next Space and Previous Space")
+                            Text("Applies to moves to the next or previous Space")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }

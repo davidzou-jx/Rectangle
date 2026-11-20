@@ -377,7 +377,9 @@ extension AppDelegate: NSMenuDelegate {
     
     func addWindowActionMenuItems(showAdditional: Bool = Defaults.showAdditionalSizesInMenu.userEnabled,
                                   showAllActions: Bool = Defaults.showAllActionsInMenu.userEnabled) {
-        let additionalSizeCategories: Set<WindowActionCategory> = [.eighths, .ninths, .twelfths, .sixteenths, .tiling]
+        let extraCategories: Set<WindowActionCategory> = [
+            .eighths, .ninths, .twelfths, .sixteenths, .tiling, .switchDesktop, .moveDesktop
+        ]
         let submenuOnlyWhenAdditional: Set<WindowActionCategory> = [.thirds, .size]
         var menuIndex = 0
         var categoryMenus: [CategoryMenu] = []
@@ -421,7 +423,7 @@ extension AppDelegate: NSMenuDelegate {
             for categoryMenu in sortedCategoryMenus {
                 categoryMenu.menu.delegate = self
                 let menuMenuItem = NSMenuItem(title: categoryMenu.category.displayName, action: nil, keyEquivalent: "")
-                if additionalSizeCategories.contains(categoryMenu.category) {
+                if extraCategories.contains(categoryMenu.category) {
                     menuMenuItem.isHidden = !showAdditional
                     additionalSizeMenuItems.append(menuMenuItem)
                 }
