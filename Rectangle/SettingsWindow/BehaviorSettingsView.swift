@@ -65,6 +65,14 @@ struct BehaviorSettingsView: View {
                 }
 
 
+                Picker("Reposition during tiling", selection: $viewModel.directionalTilingRepositionCommand) {
+                    Text("Off").tag("")
+                    ForEach(DirectionalHalfTiling.repositionCommands, id: \.self) { action in
+                        Text(action.displayName ?? action.name).tag(action.name)
+                    }
+                }
+                .help("Use this command’s shortcut to move a tile horizontally while the tiling sequence is active.")
+
                 HStack {
                     Text("Larger / Smaller")
                     Spacer()

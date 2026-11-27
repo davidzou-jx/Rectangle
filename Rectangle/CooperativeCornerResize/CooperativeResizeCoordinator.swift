@@ -107,7 +107,8 @@ struct CooperativeResizeCoordinator {
                                                      newFocusedFrame: calcResult.rect,
                                                      screenFrame: request.screenFrame,
                                                      destinationScreenIsCurrentScreen: request.destinationScreenIsCurrentScreen,
-                                                     lastRectangleAction: request.lastRectangleAction)
+                                                     lastRectangleAction: request.lastRectangleAction,
+                                                     allowsCycleLookAhead: request.allowsCycleLookAhead)
         else {
             ActiveSideSplitRatios.shared.recordSideAction(calcResult.resultingAction,
                                                           targetFrame: calcResult.initialRect,
@@ -232,7 +233,8 @@ struct CooperativeResizeCoordinator {
                                              newFocusedFrame: CGRect,
                                              screenFrame: CGRect,
                                              destinationScreenIsCurrentScreen: Bool,
-                                             lastRectangleAction: RectangleAction?) -> CooperativeCornerApplicationPlan? {
+                                             lastRectangleAction: RectangleAction?,
+                                             allowsCycleLookAhead: Bool) -> CooperativeCornerApplicationPlan? {
         guard Self.allowsResize(from: source),
               let focusedWindowId,
               !focusedWindowIsFixedSize,
@@ -297,7 +299,7 @@ struct CooperativeResizeCoordinator {
                                                                                   tolerance: tolerance,
                                                                                   gapSize: gapSize)
             : newFocusedFrame
-        if isRepeatedCooperativeAction,
+        if allowsCycleLookAhead, isRepeatedCooperativeAction,
            let lookAheadTarget = cycleLookAheadTargetForMinimumRestrictedAdjacent(action: action,
                                                                                   oldFocusedFrame: oldFocusedFrame,
                                                                                   requestedFocusedFrame: requestedFocusedFrame,
@@ -1599,6 +1601,7 @@ struct WindowMoveRequest {
     let screenFrame: CGRect
     let destinationScreenIsCurrentScreen: Bool
     let lastRectangleAction: RectangleAction?
+    var allowsCycleLookAhead = true
 }
 
 /// A window move in progress while cooperative resize is on.

@@ -27,6 +27,7 @@ final class CooperativeResizeExecutionTests: XCTestCase {
         let settings: [(Default, CodableDefault)] = [
             (Defaults.subsequentExecutionMode, CodableDefault(int: SubsequentExecutionMode.resize.rawValue)),
             (Defaults.cooperativeCornerResize, CodableDefault(bool: true)),
+            (Defaults.directionalTilingRepositionCommand, CodableDefault(string: nil)),
             (Defaults.cornerCycleExpansionAxis, CodableDefault(int: CornerCycleExpansionAxis.vertical.rawValue)),
             (Defaults.experimentalWindowAnimations, CodableDefault(bool: false)),
             (Defaults.useCursorScreenDetection, CodableDefault(bool: false)),
@@ -72,7 +73,143 @@ final class CooperativeResizeExecutionTests: XCTestCase {
         super.tearDown()
     }
 
+    func testDirectionalKeyboardSequenceKeepsTheAnchoredEdgeWhenResizingNeighbors() {
+        for anchor in [WindowAction.leftHalf, .rightHalf] {
+            let focusedX: CGFloat = anchor == .leftHalf ? 0 : 600
+            let focused = window(focusedId, CGRect(x: focusedX, y: 0, width: 600, height: 900))
+            let opposite: WindowAction = anchor == .leftHalf ? .rightHalf : .leftHalf
+            let neighborX: CGFloat = anchor == .leftHalf ? 600 : 0
+            let neighbor = window(neighborId, CGRect(x: neighborX, y: 0, width: 600, height: 900))
+            // Keep one manager (and its keyboard sequence) for all subsequent presses.
+            let sequenceManager = makeManager(windows: [focused, neighbor])
+            sequenceManager.execute(ExecutionParameters(anchor, windowElement: focused))
+            sequenceManager.execute(ExecutionParameters(opposite, windowElement: focused))
+            XCTAssertEqual(focused.frame.width, 800)
+            XCTAssertEqual(neighbor.frame.width, 400)
+            sequenceManager.execute(ExecutionParameters(opposite, windowElement: focused))
+            XCTAssertEqual(focused.frame.width, 900)
+            XCTAssertEqual(neighbor.frame.width, 300)
+            sequenceManager.execute(ExecutionParameters(anchor, windowElement: focused))
+            XCTAssertEqual(focused.frame.width, 600)
+            assertHistory(focused, action: anchor, count: 4)
+        }
+    }
+
+    func testDirectionalKeyboardStartsAtHalfInsteadOfUsingCooperativeCycleLookAhead() {
+        let focused = window(focusedId, CGRect(x: 0, y: 0, width: 700, height: 900))
+        let neighbor = window(neighborId, CGRect(x: 700, y: 0, width: 500, height: 900))
+        seedHistory(focused, action: .leftHalf)
+        let manager = makeManager(windows: [focused, neighbor])
+
+        manager.execute(ExecutionParameters(.leftHalf, windowElement: focused))
+
+        assertFrame(focused, CGRect(x: 0, y: 0, width: 600, height: 900))
+        assertFrame(neighbor, CGRect(x: 600, y: 0, width: 600, height: 900))
+    }
+
+    func testDirectionalKeyboardShrinksAndHoldsWithoutCooperativeResize() {
+        Defaults.cooperativeCornerResize.enabled = false
+        for anchor in [WindowAction.leftHalf, .rightHalf] {
+            let focused = window(focusedId, CGRect(x: 0, y: 0, width: 600, height: 900))
+            let manager = makeManager(windows: [focused])
+            for width: CGFloat in [600, 400, 300, 300] {
+                manager.execute(ExecutionParameters(anchor, windowElement: focused))
+                assertFrame(focused, CGRect(x: anchor == .leftHalf ? 0 : 1200 - width,
+                                            y: 0, width: width, height: 900))
+            }
+        }
+    }
+
+    func testMixedDirectionalSequenceUsesTheGapsOfEachPlacement() {
+        Defaults.gapSize.value = 10
+        let focused = window(focusedId, CGRect(x: 20, y: 20, width: 500, height: 500))
+        let manager = makeManager(windows: [focused])
+        let actions: [WindowAction] = [.rightHalf, .rightHalf, .topHalf, .bottomHalf, .bottomHalf, .rightHalf]
+        let expected = [
+            CGRect(x: 605, y: 10, width: 585, height: 880),
+            CGRect(x: 805, y: 10, width: 385, height: 880),
+            CGRect(x: 805, y: 455, width: 385, height: 435),
+            CGRect(x: 805, y: 10, width: 385, height: 880),
+            CGRect(x: 805, y: 10, width: 385, height: 435),
+            CGRect(x: 905, y: 10, width: 285, height: 435)
+        ]
+        for (action, frame) in zip(actions, expected) {
+            manager.execute(ExecutionParameters(action, windowElement: focused))
+            assertFrame(focused, frame)
+        }
+    }
+
+    func testVerticalPressPreservesWidthRealizedByCooperativeResize() {
+        let focused = window(focusedId, CGRect(x: 0, y: 0, width: 600, height: 900))
+        let neighbor = window(neighborId, CGRect(x: 600, y: 0, width: 600, height: 900))
+        neighbor.reportedMinimumSize = CGSize(width: 500, height: 100)
+        let manager = makeManager(windows: [focused, neighbor])
+
+        manager.execute(ExecutionParameters(.leftHalf, windowElement: focused))
+        manager.execute(ExecutionParameters(.rightHalf, windowElement: focused))
+        assertFrame(focused, CGRect(x: 0, y: 0, width: 700, height: 900))
+
+        manager.execute(ExecutionParameters(.topHalf, windowElement: focused))
+        assertFrame(focused, CGRect(x: 0, y: 450, width: 700, height: 450))
+        assertFrame(neighbor, CGRect(x: 700, y: 0, width: 500, height: 900))
+    }
+
+    func testRepositionTogglesEachWidthFromEitherEdge() {
+        let cases: [([WindowAction], CGFloat, CGFloat)] = [
+            ([], 600, 300),
+            ([.leftHalf], 400, 400),
+            ([.leftHalf, .leftHalf], 300, 300),
+            ([.rightHalf], 800, 400),
+            ([.rightHalf, .rightHalf], 900, 300)
+        ]
+        for (steps, width, leftShiftedX) in cases {
+            for anchor in [WindowAction.leftHalf, .rightHalf] {
+                let focused = window(focusedId, CGRect(x: 20, y: 20, width: 500, height: 500))
+                let manager = makeManager(windows: [focused])
+                let mirroredSteps = steps.map { action -> WindowAction in
+                    if anchor == .leftHalf { return action }
+                    return action == .leftHalf ? .rightHalf : .leftHalf
+                }
+                for action in [anchor] + mirroredSteps + [.topHalf] {
+                    manager.execute(ExecutionParameters(action, windowElement: focused))
+                }
+
+                let expectedX = anchor == .leftHalf ? leftShiftedX : 1200 - leftShiftedX - width
+                manager.execute(ExecutionParameters(.maximize, windowElement: focused))
+                assertFrame(focused, CGRect(x: expectedX, y: 450, width: width, height: 450))
+
+                manager.execute(ExecutionParameters(.bottomHalf, windowElement: focused))
+                assertFrame(focused, CGRect(x: expectedX, y: 0, width: width, height: 900))
+                manager.execute(ExecutionParameters(.maximize, windowElement: focused))
+                assertFrame(focused, CGRect(x: anchor == .leftHalf ? 0 : 1200 - width,
+                                            y: 0, width: width, height: 900))
+            }
+        }
+    }
+
+    func testConfiguredRepositionCommandAndRegularMaximize() {
+        Defaults.directionalTilingRepositionCommand.value = WindowAction.center.name
+        Defaults.gapSize.value = 10
+        let focused = window(focusedId, CGRect(x: 20, y: 20, width: 500, height: 500))
+        let manager = makeManager(windows: [focused])
+        manager.execute(ExecutionParameters(.topHalf, windowElement: focused))
+        let fullWidth = focused.frame
+        manager.execute(ExecutionParameters(.center, windowElement: focused))
+        XCTAssertEqual(focused.frame, fullWidth)
+
+        for action in [WindowAction.rightHalf, .rightHalf, .rightHalf, .center] {
+            manager.execute(ExecutionParameters(action, windowElement: focused))
+        }
+        assertFrame(focused, CGRect(x: 605, y: 455, width: 285, height: 435))
+
+        manager.execute(ExecutionParameters(.maximize, windowElement: focused))
+        XCTAssertGreaterThan(focused.frame.width, 1100)
+        XCTAssertGreaterThan(focused.frame.height, 800)
+    }
+
     // MARK: - Cooperative placement
+
+    // Configured cycle tests use drag snapping, which retains the existing cycle behavior.
 
     func testRepeatedCornerActionResizesNeighborBeforeExpandingFocusedWindow() {
         let focused = window(focusedId, CGRect(x: 0, y: 0, width: 600, height: 450))
@@ -96,7 +233,7 @@ final class CooperativeResizeExecutionTests: XCTestCase {
         seedHistory(neighbor, action: .rightHalf)
 
         // Expanding: the neighbor makes room first.
-        execute(.leftHalf, on: focused, among: [focused, neighbor])
+        execute(.leftHalf, on: focused, among: [focused, neighbor], source: .dragToSnap)
         assertFrame(focused, CGRect(x: 0, y: 0, width: 800, height: 900))
         assertFrame(neighbor, CGRect(x: 800, y: 0, width: 400, height: 900))
         assertWritten(neighborId, before: focusedId)
@@ -106,7 +243,7 @@ final class CooperativeResizeExecutionTests: XCTestCase {
 
         // Shrinking: the focused window gives up the room first.
         writes = []
-        execute(.leftHalf, on: focused, among: [focused, neighbor])
+        execute(.leftHalf, on: focused, among: [focused, neighbor], source: .dragToSnap)
         assertFrame(focused, CGRect(x: 0, y: 0, width: 400, height: 900))
         assertFrame(neighbor, CGRect(x: 400, y: 0, width: 800, height: 900))
         assertWritten(focusedId, before: neighborId)
@@ -121,7 +258,7 @@ final class CooperativeResizeExecutionTests: XCTestCase {
         let neighbor = window(neighborId, CGRect(x: 600, y: 0, width: 600, height: 900))
         seedHistory(focused, action: .leftHalf)
 
-        execute(.leftHalf, on: focused, among: [focused, neighbor])
+        execute(.leftHalf, on: focused, among: [focused, neighbor], source: .dragToSnap)
 
         assertFrame(focused, CGRect(x: 600, y: 0, width: 600, height: 900))
         assertUntouched(neighbor)
@@ -138,7 +275,7 @@ final class CooperativeResizeExecutionTests: XCTestCase {
         seedHistory(focused, action: .leftHalf)
         seedHistory(neighbor, action: .rightHalf)
 
-        execute(.leftHalf, on: focused, among: [focused, neighbor])
+        execute(.leftHalf, on: focused, among: [focused, neighbor], source: .dragToSnap)
 
         assertFrame(focused, CGRect(x: 0, y: 0, width: 700, height: 900))
         assertFrame(neighbor, CGRect(x: 700, y: 0, width: 500, height: 900))
@@ -162,7 +299,7 @@ final class CooperativeResizeExecutionTests: XCTestCase {
         seedHistory(focused, action: .leftHalf, count: 2)
         seedHistory(neighbor, action: .rightHalf, count: 2)
 
-        execute(.leftHalf, on: focused, among: [focused, neighbor])
+        execute(.leftHalf, on: focused, among: [focused, neighbor], source: .dragToSnap)
 
         assertFrame(focused, CGRect(x: 0, y: 0, width: 500, height: 900))
         assertFrame(neighbor, CGRect(x: 500, y: 0, width: 700, height: 900))
@@ -180,14 +317,14 @@ final class CooperativeResizeExecutionTests: XCTestCase {
         seedHistory(focused, action: .leftHalf)
 
         // Expanding: the adjacent window makes room before the matching one grows into it.
-        execute(.leftHalf, on: focused, among: [focused, stacked, neighbor])
+        execute(.leftHalf, on: focused, among: [focused, stacked, neighbor], source: .dragToSnap)
         assertFrame(stacked, CGRect(x: 0, y: 0, width: 800, height: 900))
         assertFrame(neighbor, CGRect(x: 800, y: 0, width: 400, height: 900))
         assertWritten(neighborId, before: stackedId)
 
         // Shrinking: the matching window gives up the room before the adjacent one takes it.
         writes = []
-        execute(.leftHalf, on: focused, among: [focused, stacked, neighbor])
+        execute(.leftHalf, on: focused, among: [focused, stacked, neighbor], source: .dragToSnap)
         assertFrame(stacked, CGRect(x: 0, y: 0, width: 400, height: 900))
         assertFrame(neighbor, CGRect(x: 400, y: 0, width: 800, height: 900))
         assertWritten(stackedId, before: neighborId)
@@ -215,7 +352,7 @@ final class CooperativeResizeExecutionTests: XCTestCase {
         seedHistory(focused, action: .leftHalf)
         let manager = makeManager(windows: [focused, neighbor])
 
-        manager.execute(ExecutionParameters(.leftHalf, windowElement: focused))
+        manager.execute(ExecutionParameters(.leftHalf, windowElement: focused, source: .dragToSnap))
 
         assertFrame(focused, CGRect(x: 0, y: 0, width: 400, height: 900))
         assertFrame(neighbor, CGRect(x: 400, y: 0, width: 800, height: 900))
@@ -231,7 +368,7 @@ final class CooperativeResizeExecutionTests: XCTestCase {
         let stacked = window(stackedId, CGRect(x: 0, y: 0, width: 500, height: 900))
         seedHistory(focused, action: .leftHalf)
 
-        execute(.rightHalf, on: focused, among: [focused, stacked])
+        execute(.rightHalf, on: focused, among: [focused, stacked], source: .dragToSnap)
 
         assertFrame(stacked, CGRect(x: 0, y: 0, width: 400, height: 900))
         assertFrame(focused, CGRect(x: 400, y: 0, width: 800, height: 900))
@@ -289,7 +426,7 @@ final class CooperativeResizeExecutionTests: XCTestCase {
         let neighbor = window(neighborId, CGRect(x: 600, y: 0, width: 600, height: 900))
         seedHistory(focused, action: .leftHalf)
 
-        execute(.leftHalf, on: focused, among: [focused, neighbor])
+        execute(.leftHalf, on: focused, among: [focused, neighbor], source: .dragToSnap)
 
         assertFrame(focused, CGRect(x: 0, y: 0, width: 800, height: 900))
         assertUntouched(neighbor)

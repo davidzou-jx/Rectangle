@@ -17,6 +17,7 @@ class Defaults {
     static let menuBarYabaiLabelAlignment = IntEnumDefault<StatusItemSpaceLabelAlignment>(key: "menuBarYabaiLabelAlignment", defaultValue: .ink)
     static let alternateDefaultShortcuts = BoolDefault(key: "alternateDefaultShortcuts") // switch to magnet defaults
     static let subsequentExecutionMode = SubsequentExecutionDefault()
+    static let directionalTilingRepositionCommand = StringDefault(key: "directionalTilingRepositionCommand")
     static let tileColumnsMaxWindows = PositiveIntDefault(key: "tileColumnsMaxWindows", defaultValue: 3)
     static let tileRowsMaxWindows = PositiveIntDefault(key: "tileRowsMaxWindows", defaultValue: 3)
     static let selectedCycleSizes = CycleSizesDefault()
@@ -167,6 +168,7 @@ class Defaults {
         menuBarYabaiLabelAlignment,
         alternateDefaultShortcuts,
         subsequentExecutionMode,
+        directionalTilingRepositionCommand,
         tileColumnsMaxWindows,
         tileRowsMaxWindows,
         selectedCycleSizes,

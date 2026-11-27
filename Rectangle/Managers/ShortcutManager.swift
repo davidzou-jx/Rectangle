@@ -263,6 +263,7 @@ class ShortcutManager {
             return
         }
 
+        windowManager.resetDirectionalTilingIfNeeded(for: parameters)
         Notification.Name.windowActionWillExecute.post(object: parameters)
 
         if parameters.action == .focusNextDisplay {
@@ -291,6 +292,7 @@ class ShortcutManager {
 
         // Check if repeat cycles displays
         if Defaults.subsequentExecutionMode.value == .cycleMonitor,
+           !DirectionalHalfTiling.accepts(parameters.action, source: parameters.source),
            parameters.source != .titleBar, parameters.source != .newWindow,
            parameters.action.classification != .size,
            parameters.action.classification != .display {
@@ -301,7 +303,8 @@ class ShortcutManager {
                 return
             }
 
-            if isRepeatAction(parameters: parameters, windowElement: windowElement, windowId: windowId),
+            if !windowManager.canRepositionDirectionalTile(for: parameters, windowElement: windowElement, windowId: windowId),
+               isRepeatAction(parameters: parameters, windowElement: windowElement, windowId: windowId),
                RepeatedMaximizeRestore.restoreRect(for: parameters.action, windowId: windowId, windowRect: windowManager.logicalFrame(for: windowElement)) == nil {
                 if let screen = screenDetection.detectScreens(using: windowElement)?.adjacentScreens?.next{
                     parameters = ExecutionParameters(parameters.action, updateRestoreRect: parameters.updateRestoreRect, screen: screen, windowElement: windowElement, windowId: windowId, source: parameters.source, preservesFocus: parameters.preservesFocus, completion: parameters.completion, cancellation: parameters.cancellation)

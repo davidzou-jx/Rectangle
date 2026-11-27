@@ -14,6 +14,12 @@ final class BehaviorSettingsViewModel {
         }
     }
     
+    var directionalTilingRepositionCommand: String {
+        didSet {
+            Defaults.directionalTilingRepositionCommand.value = directionalTilingRepositionCommand
+        }
+    }
+
     var selectedCycleSizes: Set<CycleSize> = []
     var cornerCycleExpansionAxis: CornerCycleExpansionAxis {
         didSet {
@@ -231,6 +237,7 @@ final class BehaviorSettingsViewModel {
     init() {
         
         self.subsequentExecutionMode = Defaults.subsequentExecutionMode.value
+        self.directionalTilingRepositionCommand = DirectionalHalfTiling.repositionCommand?.name ?? ""
         let isCycleChanged = Defaults.cycleSizesIsChanged.enabled
         self.selectedCycleSizes = isCycleChanged ? Defaults.selectedCycleSizes.value : CycleSize.defaultSizes
         self.cornerCycleExpansionAxis = Defaults.cornerCycleExpansionAxis.value
@@ -298,6 +305,7 @@ final class BehaviorSettingsViewModel {
     
     func reloadFromDefaults() {
         self.subsequentExecutionMode = Defaults.subsequentExecutionMode.value
+        self.directionalTilingRepositionCommand = DirectionalHalfTiling.repositionCommand?.name ?? ""
         let isCycleChanged = Defaults.cycleSizesIsChanged.enabled
         self.selectedCycleSizes = isCycleChanged ? Defaults.selectedCycleSizes.value : CycleSize.defaultSizes
         self.cornerCycleExpansionAxis = Defaults.cornerCycleExpansionAxis.value
