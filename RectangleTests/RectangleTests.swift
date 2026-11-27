@@ -11330,7 +11330,7 @@ class ShortcutManagerSessionTests: XCTestCase {
         }
     }
 
-    func testDisplayCycleKeepsPreservingFocus() throws {
+    func testDisplayCycleKeepsPreservingFocusAndLetsHalfShortcutsStayOnTheirDisplay() throws {
         try withExecutionSettings(subsequentExecutionMode: .cycleMonitor, pointerTargeting: true) {
             let window = TestWindow(windowId: 987_003)
             defer { AppDelegate.windowHistory.lastRectangleActions.removeValue(forKey: 987_003) }
@@ -11342,7 +11342,14 @@ class ShortcutManagerSessionTests: XCTestCase {
             harness.notificationCenter.post(name: WindowAction.leftHalf.notificationName,
                                             object: ExecutionParameters(.leftHalf, windowElement: window, windowId: 987_003, preservesFocus: true))
 
-            let parameters = try XCTUnwrap(windowManager.executedParameters.first)
+            let shortcut = try XCTUnwrap(windowManager.executedParameters.first)
+            XCTAssertNil(shortcut.screen)
+            XCTAssertTrue(shortcut.preservesFocus)
+
+            harness.notificationCenter.post(name: WindowAction.leftHalf.notificationName,
+                                            object: ExecutionParameters(.leftHalf, windowElement: window, windowId: 987_003,
+                                                                        source: .menuItem, preservesFocus: true))
+            let parameters = try XCTUnwrap(windowManager.executedParameters.dropFirst().first)
             XCTAssertTrue(parameters.screen === screen)
             XCTAssertTrue(parameters.preservesFocus)
         }

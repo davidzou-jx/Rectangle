@@ -11,6 +11,7 @@ class WindowManager {
     private let windowHistory: WindowHistory
     private var windowSizeWarning: WindowSizeWarning?
     private var executionID = 0
+    private var directionalHalfTiling = DirectionalHalfTiling()
     private let coordinator: SpaceOperationCoordinator
     private var interruptionObservers = [(NotificationCenter, NSObjectProtocol)]()
 
@@ -42,6 +43,7 @@ class WindowManager {
                                                                NSWorkspace.sessionDidResignActiveNotification])] {
             for name in names {
                 let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    self?.directionalHalfTiling.reset()
                     self?.executionID &+= 1
                     self?.hideSizeConstraintWarning()
                 }
@@ -64,11 +66,30 @@ class WindowManager {
         windowHistory.recordAction(windowId: windowId, resultingRect: resultingRect, action: action, subAction: subAction, incrementCount: incrementCount)
     }
     
+    func resetDirectionalTilingIfNeeded(for parameters: ExecutionParameters) {
+        if !DirectionalHalfTiling.accepts(parameters.action, source: parameters.source)
+            && !DirectionalHalfTiling.isRepositionCommand(parameters.action, source: parameters.source) {
+            directionalHalfTiling.reset()
+        }
+    }
+
+    func canRepositionDirectionalTile(for parameters: ExecutionParameters, windowElement: AccessibilityElement,
+                                     windowId: CGWindowID) -> Bool {
+        guard DirectionalHalfTiling.isRepositionCommand(parameters.action, source: parameters.source),
+              directionalHalfTiling.isActive(for: windowId) else { return false }
+        let screen = parameters.screen ?? (Defaults.useCursorScreenDetection.enabled
+            ? screenDetection.detectScreensAtCursor()?.currentScreen
+            : screenDetection.detectScreens(using: windowElement)?.currentScreen)
+        guard let screen else { return false }
+        return directionalHalfTiling.matchesScreenFrame(screen.adjustedVisibleFrame(TodoManager.isTodoWindow(windowId)))
+    }
+
     func execute(_ parameters: ExecutionParameters) {
         var completionDeferred = false
         defer { if !completionDeferred { parameters.completion?() } }
         guard coordinator.canContinue, !coordinator.isOperationInProgress else { return }
         hideSizeConstraintWarning()
+        resetDirectionalTilingIfNeeded(for: parameters)
 
         guard let frontmostWindowElement = parameters.windowElement ?? AccessibilityElement.getFrontWindowElement()
         else {
@@ -189,47 +210,68 @@ class WindowManager {
         let windowCalculation = WindowCalculationFactory.calculationsByAction[action]
         
         let calculationParams = WindowCalculationParameters(window: currentWindow, usableScreens: usableScreens, action: action, lastAction: lastRectangleAction, ignoreTodo: ignoreTodo)
-        guard var calcResult = windowCalculation?.calculate(calculationParams) else {
+        let directionalMove = directionalHalfTiling.calculate(calculationParams, source: parameters.source)
+        guard var calcResult = directionalMove?.calculation ?? windowCalculation?.calculate(calculationParams) else {
             NSSound.beep()
             Logger.log("Nil calculation result")
             return
         }
         
-        let gapsApplicable = calcResult.resultingAction.gapsApplicable
+        let isReposition = directionalMove?.isReposition == true
+        let placementAction: WindowAction = isReposition ? .center : action
+        let gapsApplicable: Dimension = directionalMove == nil ? calcResult.resultingAction.gapsApplicable : .both
         
-        if Defaults.gapSize.value > 0, gapsApplicable != .none {
+        if !isReposition, Defaults.gapSize.value > 0, gapsApplicable != .none {
             let gapSharedEdges = calcResult.resultingSubAction?.gapSharedEdge ?? calcResult.resultingAction.gapSharedEdge
             
             calcResult.rect = GapCalculation.applyGaps(calcResult.rect, dimension: gapsApplicable, sharedEdges: gapSharedEdges, gapSize: Defaults.gapSize.value, skipTopGap: Defaults.skipGapTopEdge.enabled)
         }
 
-        if Defaults.cyclingOverlapOffset.userEnabled, action.overlapOffsetApplies {
+        if !isReposition, Defaults.cyclingOverlapOffset.userEnabled, action.overlapOffsetApplies {
             calcResult.rect = OverlapOffsetGeometry.applyOverlapOffsetIfNeeded(calcResult.rect, windowId: windowId, screen: calcResult.screen)
         }
 
-        let willResize = action.resizes || calcResult.rect.size != currentNormalizedRect.size
+        // Continue from the live frame (or pending animation target) on the untouched axis,
+        // including any adjustments made by the window or cooperative resizing.
+        if let directionalMove {
+            switch directionalMove.preservedDimension {
+            case .horizontal:
+                calcResult.rect.origin.x = currentNormalizedRect.minX
+                calcResult.rect.size.width = currentNormalizedRect.width
+            case .vertical:
+                calcResult.rect.origin.y = currentNormalizedRect.minY
+                calcResult.rect.size.height = currentNormalizedRect.height
+            default:
+                break
+            }
+        }
+
+        let willResize = placementAction.resizes || calcResult.rect.size != currentNormalizedRect.size
         let isFixedSize = (!frontmostWindowElement.isResizable() && willResize) || frontmostWindowElement.isSystemDialog == true
         let visibleFrameOfDestinationScreen = calcResult.resultingScreenFrame ?? calcResult.screen.adjustedVisibleFrame(ignoreTodo)
         let isMovedAcrossDisplays = sourceScreens.currentScreen != calcResult.screen
         
-        let cooperativeMove = cooperativeResize?.beginMove(
-            WindowMoveRequest(calcResult: calcResult,
-                              windowId: windowId,
-                              isFixedSize: isFixedSize,
-                              minimumSize: frontmostWindowElement.minimumSize,
-                              action: action,
-                              source: parameters.source,
-                              currentFrame: currentNormalizedRect,
-                              screenFrame: visibleFrameOfDestinationScreen,
-                              destinationScreenIsCurrentScreen: !isMovedAcrossDisplays,
-                              lastRectangleAction: lastRectangleAction))
+        let cooperativeAction = directionalMove == nil ? action : directionalMove?.cooperativeAction
+        let cooperativeMove = cooperativeAction.flatMap { cooperativeAction in
+            cooperativeResize?.beginMove(WindowMoveRequest(calcResult: calcResult,
+                                                           windowId: windowId,
+                                                           isFixedSize: isFixedSize,
+                                                           minimumSize: frontmostWindowElement.minimumSize,
+                                                           action: cooperativeAction,
+                                                           source: parameters.source,
+                                                           currentFrame: currentNormalizedRect,
+                                                           screenFrame: visibleFrameOfDestinationScreen,
+                                                           destinationScreenIsCurrentScreen: !isMovedAcrossDisplays,
+                                                           lastRectangleAction: lastRectangleAction,
+                                                           allowsCycleLookAhead: directionalMove == nil))
+        }
         
         if let cooperativeMove {
             calcResult = cooperativeMove.calcResult
         }
 
         let resultParameters = ResultParameters(windowId: windowId,
-                                                action: action,
+                                                action: placementAction,
                                                 windowElement: frontmostWindowElement,
                                                 calcResult: calcResult,
                                                 usableScreens: sourceScreens,
@@ -291,8 +333,10 @@ class WindowManager {
             }
 
             if !isMovedAcrossDisplays {
-                cooperativeMove?.cleanUp(resultingRect: resultingRect,
-                                         screenFrame: sourceScreens.currentScreen.adjustedVisibleFrame(ignoreTodo))
+                if directionalMove?.continuesSequence != true {
+                    cooperativeMove?.cleanUp(resultingRect: resultingRect,
+                                             screenFrame: sourceScreens.currentScreen.adjustedVisibleFrame(ignoreTodo))
+                }
                 if animatedFrame == nil {
                     resultingRect = frontmostWindowElement.frame
                 }
@@ -308,9 +352,9 @@ class WindowManager {
                          action: calcResult.resultingAction, subAction: calcResult.resultingSubAction)
             let placement = WindowAnimationPlacement(
                 screenFrame: visibleFrameOfDestinationScreen.screenFlipped,
-                sharedEdges: action.resizes ? Defaults.moveFixedSizeToEdge.value.alignmentEdges(
+                sharedEdges: placementAction.resizes ? Defaults.moveFixedSizeToEdge.value.alignmentEdges(
                     for: calcResult.initialRect.screenFlipped, in: visibleFrameOfDestinationScreen.screenFlipped) : nil,
-                constrainToScreen: !(action.allowedToExtendOutsideCurrentScreenArea && !NSScreen.screensHaveSeparateSpaces),
+                constrainToScreen: !(placementAction.allowedToExtendOutsideCurrentScreenArea && !NSScreen.screensHaveSeparateSpaces),
                 gap: CGFloat(Defaults.gapSize.value))
             windowAnimator.animate(frontmostWindowElement,
                                    to: calcResult.rect.screenFlipped,
