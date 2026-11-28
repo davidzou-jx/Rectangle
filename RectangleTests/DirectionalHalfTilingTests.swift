@@ -41,6 +41,24 @@ final class DirectionalHalfTilingTests: XCTestCase {
         }
     }
 
+    func testVerticalThirdsHoldAndReversalReturnsToTheAnchoredHalf() throws {
+        for anchor in [WindowAction.topHalf, .bottomHalf] {
+            let opposite: WindowAction = anchor == .topHalf ? .bottomHalf : .topHalf
+            for direction in [anchor, opposite] {
+                var state = DirectionalHalfTiling()
+                let half = try XCTUnwrap(press(anchor, state: &state)).rect
+                let height: CGFloat = direction == anchor ? 300 : 600
+                let expected = CGRect(x: -1200, y: anchor == .topHalf ? 920 - height : 20,
+                                      width: 1200, height: height)
+
+                XCTAssertEqual(press(direction, state: &state)?.rect, expected)
+                XCTAssertEqual(press(direction, state: &state)?.rect, expected)
+                let reverse = direction == anchor ? opposite : anchor
+                XCTAssertEqual(press(reverse, state: &state)?.rect, half)
+            }
+        }
+    }
+
     func testTimerRefreshesOnEachPressAndExpiresAtTheBoundary() {
         var state = DirectionalHalfTiling()
         _ = press(.rightHalf, state: &state, time: 10)
@@ -54,15 +72,15 @@ final class DirectionalHalfTilingTests: XCTestCase {
 
     func testVerticalFirstAndHorizontalReversalPreserveTheOtherAxis() {
         var state = DirectionalHalfTiling()
-        let actions: [WindowAction] = [.bottomHalf, .leftHalf, .rightHalf, .topHalf, .leftHalf, .topHalf, .topHalf]
+        let actions: [WindowAction] = [.bottomHalf, .leftHalf, .rightHalf, .topHalf, .leftHalf, .bottomHalf, .bottomHalf]
         let expected = [
             CGRect(x: -1200, y: 20, width: 1200, height: 450),
             CGRect(x: -1200, y: 20, width: 600, height: 450),
             CGRect(x: -1200, y: 20, width: 800, height: 450),
-            CGRect(x: -1200, y: 20, width: 800, height: 900),
-            CGRect(x: -1200, y: 20, width: 600, height: 900),
-            CGRect(x: -1200, y: 470, width: 600, height: 450),
-            CGRect(x: -1200, y: 470, width: 600, height: 450)
+            CGRect(x: -1200, y: 20, width: 800, height: 600),
+            CGRect(x: -1200, y: 20, width: 600, height: 600),
+            CGRect(x: -1200, y: 20, width: 600, height: 450),
+            CGRect(x: -1200, y: 20, width: 600, height: 300)
         ]
         XCTAssertEqual(actions.compactMap { press($0, state: &state)?.rect }, expected)
     }
@@ -76,7 +94,8 @@ final class DirectionalHalfTilingTests: XCTestCase {
                        CGRect(x: -400, y: 470, width: 400, height: 450))
         XCTAssertEqual(press(.bottomHalf, state: &state, time: 13.5)?.rect,
                        CGRect(x: -1200, y: 20, width: 1200, height: 450))
-        XCTAssertEqual(press(.topHalf, state: &state, time: 14)?.rect, screen.frame)
+        XCTAssertEqual(press(.topHalf, state: &state, time: 14)?.rect,
+                       CGRect(x: -1200, y: 20, width: 1200, height: 600))
         XCTAssertEqual(press(.rightHalf, state: &state, time: 15.5)?.rect,
                        CGRect(x: -600, y: 20, width: 600, height: 900))
     }

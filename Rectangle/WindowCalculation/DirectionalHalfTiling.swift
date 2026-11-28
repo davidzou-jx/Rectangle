@@ -11,6 +11,34 @@ struct DirectionalHalfTiling {
         var continuesSequence: Bool { isReposition || preservedDimension != .none }
     }
 
+    private struct Axis {
+        private(set) var anchor: WindowAction?
+        private(set) var step = 0
+        private var direction: WindowAction?
+
+        var isShrinking: Bool { direction == anchor }
+
+        var fraction: Float {
+            switch step {
+            case 0: return 0.5
+            case 1: return isShrinking ? 1.0 / 3.0 : 2.0 / 3.0
+            default: return isShrinking ? 0.25 : 0.75
+            }
+        }
+
+        mutating func advance(_ action: WindowAction, maximumStep: Int) {
+            if anchor == nil {
+                anchor = action
+            } else if let direction, direction != action {
+                self.direction = nil
+                step = 0
+            } else {
+                direction = action
+                step = min(step + 1, maximumStep)
+            }
+        }
+    }
+
     static let expiration: TimeInterval = 1.5
 
     static let repositionCommands = WindowAction.active.filter { action in
@@ -32,10 +60,8 @@ struct DirectionalHalfTiling {
 
     private var windowId: CGWindowID?
     private var screenFrame: CGRect = .null
-    private var horizontalAnchor: WindowAction?
-    private var horizontalDirection: WindowAction?
-    private var horizontalStep = 0
-    private var verticalHalf: WindowAction?
+    private var horizontalTiling = Axis()
+    private var verticalTiling = Axis()
     private var originalX: CGFloat?
     private var lastPress: TimeInterval = -.infinity
 
@@ -86,29 +112,30 @@ struct DirectionalHalfTiling {
 
         let horizontal = action == .leftHalf || action == .rightHalf
         if horizontal {
-            advanceHorizontal(action)
+            originalX = nil
+            horizontalTiling.advance(action, maximumStep: 2)
         } else {
-            verticalHalf = verticalHalf == nil || verticalHalf == action ? action : nil
+            verticalTiling.advance(action, maximumStep: 1)
         }
 
         var rect = frame
-        if let horizontalAnchor {
-            let side: HalfSplitSide = horizontalAnchor == .rightHalf ? .trailing : .leading
-            rect = HalfSplitFrameCalculation.horizontalRect(in: frame, side: side, fraction: horizontalFraction)
+        if let anchor = horizontalTiling.anchor {
+            let side: HalfSplitSide = anchor == .rightHalf ? .trailing : .leading
+            rect = HalfSplitFrameCalculation.horizontalRect(in: frame, side: side, fraction: horizontalTiling.fraction)
         }
-        if let verticalHalf {
-            let side: HalfSplitSide = verticalHalf == .topHalf ? .leading : .trailing
-            let verticalRect = HalfSplitFrameCalculation.verticalRect(in: frame, side: side, fraction: 0.5)
+        if let anchor = verticalTiling.anchor {
+            let side: HalfSplitSide = anchor == .topHalf ? .leading : .trailing
+            let verticalRect = HalfSplitFrameCalculation.verticalRect(in: frame, side: side, fraction: verticalTiling.fraction)
             rect.origin.y = verticalRect.minY
             rect.size.height = verticalRect.height
         }
         return Move(calculation: WindowCalculationResult(rect: rect, screen: screen, resultingAction: anchoredAction),
                     preservedDimension: continues ? (horizontal ? .vertical : .horizontal) : .none,
-                    cooperativeAction: horizontal ? horizontalAnchor : verticalHalf)
+                    cooperativeAction: horizontal ? horizontalTiling.anchor : verticalTiling.anchor)
     }
 
     private mutating func reposition(_ current: CGRect, in frame: CGRect) -> (CGRect, WindowAction) {
-        guard let horizontalAnchor else { return (current, anchoredAction) }
+        guard let horizontalAnchor = horizontalTiling.anchor else { return (current, anchoredAction) }
         var target = current
         if let originalX {
             target.origin.x = originalX
@@ -119,55 +146,34 @@ struct DirectionalHalfTiling {
         originalX = current.minX
         let anchoredRight = horizontalAnchor == .rightHalf
         let centeredX = floor(frame.midX - current.width / 2)
-        switch horizontalStep {
+        switch horizontalTiling.step {
         case 0:
             target.origin.x = centeredX
             return (target, .centerHalf)
-        case 1 where horizontalDirection == horizontalAnchor:
+        case 1 where horizontalTiling.isShrinking:
             target.origin.x = centeredX
             return (target, .centerThird)
-        case 2 where horizontalDirection == horizontalAnchor:
+        case 2 where horizontalTiling.isShrinking:
             let quarter = floor(frame.width / 4)
             target.origin.x += anchoredRight ? -quarter : quarter
             return (target, anchoredRight ? .thirdFourth : .secondFourth)
         default:
             let gap = CGFloat(max(0, Defaults.gapSize.value))
             target.origin.x = anchoredRight ? frame.minX + gap : frame.maxX - gap - current.width
-            if horizontalStep == 1 {
+            if horizontalTiling.step == 1 {
                 return (target, anchoredRight ? .firstTwoThirds : .lastTwoThirds)
             }
             return (target, anchoredRight ? .firstThreeFourths : .lastThreeFourths)
         }
     }
 
-    private mutating func advanceHorizontal(_ action: WindowAction) {
-        originalX = nil
-        if horizontalAnchor == nil {
-            horizontalAnchor = action
-        } else if let horizontalDirection, horizontalDirection != action {
-            self.horizontalDirection = nil
-            horizontalStep = 0
-        } else {
-            horizontalDirection = action
-            horizontalStep = min(horizontalStep + 1, 2)
-        }
-    }
-
-    private var horizontalFraction: Float {
-        if horizontalStep == 0 { return 0.5 }
-        if horizontalDirection == horizontalAnchor {
-            return horizontalStep == 1 ? 1.0 / 3.0 : 0.25
-        }
-        return horizontalStep == 1 ? 2.0 / 3.0 : 0.75
-    }
-
     private var anchoredAction: WindowAction {
-        switch (horizontalAnchor, verticalHalf) {
+        switch (horizontalTiling.anchor, verticalTiling.anchor) {
         case (.leftHalf?, .topHalf?): return .topLeft
         case (.rightHalf?, .topHalf?): return .topRight
         case (.leftHalf?, .bottomHalf?): return .bottomLeft
         case (.rightHalf?, .bottomHalf?): return .bottomRight
-        default: return horizontalAnchor ?? verticalHalf ?? .maximizeHeight
+        default: return horizontalTiling.anchor ?? verticalTiling.anchor ?? .maximizeHeight
         }
     }
 }
