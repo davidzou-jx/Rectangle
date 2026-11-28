@@ -129,9 +129,9 @@ final class CooperativeResizeExecutionTests: XCTestCase {
             CGRect(x: 605, y: 10, width: 585, height: 880),
             CGRect(x: 805, y: 10, width: 385, height: 880),
             CGRect(x: 805, y: 455, width: 385, height: 435),
-            CGRect(x: 805, y: 10, width: 385, height: 880),
-            CGRect(x: 805, y: 10, width: 385, height: 435),
-            CGRect(x: 905, y: 10, width: 285, height: 435)
+            CGRect(x: 805, y: 305, width: 385, height: 585),
+            CGRect(x: 805, y: 305, width: 385, height: 585),
+            CGRect(x: 905, y: 305, width: 285, height: 585)
         ]
         for (action, frame) in zip(actions, expected) {
             manager.execute(ExecutionParameters(action, windowElement: focused))
@@ -179,10 +179,10 @@ final class CooperativeResizeExecutionTests: XCTestCase {
                 assertFrame(focused, CGRect(x: expectedX, y: 450, width: width, height: 450))
 
                 manager.execute(ExecutionParameters(.bottomHalf, windowElement: focused))
-                assertFrame(focused, CGRect(x: expectedX, y: 0, width: width, height: 900))
+                assertFrame(focused, CGRect(x: expectedX, y: 300, width: width, height: 600))
                 manager.execute(ExecutionParameters(.maximize, windowElement: focused))
                 assertFrame(focused, CGRect(x: anchor == .leftHalf ? 0 : 1200 - width,
-                                            y: 0, width: width, height: 900))
+                                            y: 300, width: width, height: 600))
             }
         }
     }

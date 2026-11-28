@@ -206,17 +206,17 @@ final class SpaceSwitchManager: SpaceActionExecuting {
               let destinationIndex = display.spaces.firstIndex(where: { $0.id == intent.destination })
         else { finish(verified: false); return }
         if sourceIndex == destinationIndex { advance(); return }
-        // Dock owns overview navigation; direct Show/Hide operations bypass that UI.
-        let direct = !missionControlSwitch && activation.isAvailable && display.spaces[sourceIndex].type == 0
-            && display.spaces[destinationIndex].type == 0
-        // Numbered commands keep their existing direct-API requirement. Relative
-        // full-screen transitions use the proven gesture path, even on macOS 27.
-        if intent.requiresDirect && !activation.isAvailable { NSSound.beep(); finish(verified: false); return }
-        let stepIndex = direct ? destinationIndex
+        let directAvailable = activation.isAvailable
+        if intent.requiresDirect && !directAvailable { NSSound.beep(); finish(verified: false); return }
+        // Dock owns Mission Control navigation. Numbered desktop commands still
+        // leave full screen one step at a time.
+        let useDirect = !missionControlSwitch && directAvailable
+            && (!intent.requiresDirect || (display.spaces[sourceIndex].type == 0
+                && display.spaces[destinationIndex].type == 0))
+        let stepIndex = useDirect ? destinationIndex
             : sourceIndex + (destinationIndex > sourceIndex ? 1 : -1)
         let target = ManagedDisplaySpaceSwitch(sourceID: display.current, destinationID: display.spaces[stepIndex].id,
                                               displayIdentifier: intent.display)
-        let useDirect = direct
         active = Transition(target: target, direct: useDirect)
         if stepIndex != destinationIndex { pending.insert(intent, at: 0) }
         let id = executionID
