@@ -14515,8 +14515,24 @@ class SpaceSwitchManagerTests: XCTestCase {
         XCTAssertFalse(manager.isSpaceActionInProgress)
     }
 
-    func testFullScreenRelativeTransitionsUseGestureInsteadOfDirectAPI() throws {
+    func testRelativeCommandsSwitchDirectlyIntoAndOutOfFullScreenInBothDirections() {
         let f = Fixture()
+        f.order[0].1[1] = (20, 4)
+        let manager = f.makeManager()
+        for action in [WindowAction.switchNextSpace, .switchNextSpace, .switchPrevSpace, .switchPrevSpace] {
+            press(manager, action)
+            f.scheduler.drain()
+        }
+        XCTAssertEqual(f.calls.map(\.sourceID), [10, 20, 30, 20])
+        XCTAssertEqual(f.calls.map(\.destinationID), [20, 30, 20, 10])
+        XCTAssertEqual(f.current["A"], 10)
+        XCTAssertTrue(f.phases.isEmpty)
+        XCTAssertFalse(manager.isSpaceActionInProgress)
+    }
+
+    func testFullScreenRelativeTransitionsUseGesturesWhenDirectAPIIsUnavailable() throws {
+        let f = Fixture()
+        f.available = false
         f.order[0].1[1] = (20, 4)
         f.screen = try cursorScreen()
         let manager = f.makeManager()
@@ -14525,6 +14541,11 @@ class SpaceSwitchManagerTests: XCTestCase {
         XCTAssertTrue(f.calls.isEmpty)
         XCTAssertEqual(f.phases, [.began, .changed, .ended])
         XCTAssertEqual(f.current["A"], 20)
+        press(manager, .switchPrevSpace)
+        f.scheduler.drain()
+        XCTAssertEqual(f.phases, [.began, .changed, .ended, .began, .changed, .ended])
+        XCTAssertEqual(f.current["A"], 10)
+        XCTAssertFalse(manager.isSpaceActionInProgress)
     }
 
     func testNumberedSwitchFromFullScreenUsesVerifiedGestureSteps() throws {
