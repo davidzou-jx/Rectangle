@@ -8,7 +8,7 @@ class ScreenDetection {
     private let logicalFrame: (AccessibilityElement) -> CGRect?
 
     init(screens: @escaping () -> [NSScreen] = { NSScreen.screens },
-         logicalFrame: @escaping (AccessibilityElement) -> CGRect? = { WindowAnimator.shared.logicalFrame(for: $0) }) {
+         logicalFrame: @escaping (AccessibilityElement) -> CGRect? = { $0.logicalFrame }) {
         availableScreens = screens
         self.logicalFrame = logicalFrame
     }

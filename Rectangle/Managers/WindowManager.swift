@@ -7,25 +7,30 @@ class WindowManager {
     private let screenDetection: ScreenDetection
     private let standardWindowMoverChain: [WindowMover]
     private let fixedSizeWindowMoverChain: [WindowMover]
+    private let screenSelector: ScreenSelector
+    private let targetAdjusterChain: [WindowTargetAdjuster]
+    private let delegateProviders: [WindowManagerDelegateProvider]
     private let windowAnimator: WindowAnimator
     private let windowHistory: WindowHistory
-    private var windowSizeWarning: WindowSizeWarning?
+    private let sizeConstraint: WindowSizeConstraint
     private var executionID = 0
     private var directionalHalfTiling = DirectionalHalfTiling()
     private let coordinator: SpaceOperationCoordinator
     private var interruptionObservers = [(NotificationCenter, NSObjectProtocol)]()
 
-    var cooperativeResize: CooperativeResizeCoordinator? { CooperativeResizeCoordinator.ifEnabled(windowHistory: windowHistory) }
     init(screenDetection: ScreenDetection = ScreenDetection(),
          windowAnimator: WindowAnimator = WindowAnimator.shared,
          windowHistory: WindowHistory = AppDelegate.windowHistory,
+         delegateProviders: [WindowManagerDelegateProvider]? = nil,
+         sizeConstraint: WindowSizeConstraint = WindowSizeConstraint(),
          coordinator: SpaceOperationCoordinator = .shared,
          notificationCenter: NotificationCenter = .default,
          workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter) {
 
         self.screenDetection = screenDetection
-        self.windowAnimator = windowAnimator
         self.coordinator = coordinator
+        self.sizeConstraint = sizeConstraint
+        self.windowAnimator = windowAnimator
         self.windowHistory = windowHistory
         standardWindowMoverChain = [
             StandardWindowMover(),
@@ -37,6 +42,18 @@ class WindowManager {
             FixedSizeWindowMover(),
             BestEffortWindowMover()
         ]
+
+        screenSelector = ScreenSelector(screenDetection: screenDetection)
+
+        // Gaps come first: the overlap offset is measured from the gapped frame.
+        targetAdjusterChain = [
+            GapTargetAdjuster(),
+            OverlapOffsetTargetAdjuster()
+        ]
+
+        self.delegateProviders = delegateProviders ?? [
+            CooperativeResizeDelegateProvider(windowHistory: windowHistory)
+        ]
         for (center, names) in [(notificationCenter, [NSApplication.didChangeScreenParametersNotification]),
                                 (workspaceNotificationCenter, [NSWorkspace.activeSpaceDidChangeNotification,
                                                                NSWorkspace.willSleepNotification,
@@ -45,7 +62,7 @@ class WindowManager {
                 let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                     self?.directionalHalfTiling.reset()
                     self?.executionID &+= 1
-                    self?.hideSizeConstraintWarning()
+                    self?.sizeConstraint.hideWarning()
                 }
                 interruptionObservers.append((center, observer))
             }
@@ -56,6 +73,14 @@ class WindowManager {
     
     func logicalFrame(for element: AccessibilityElement) -> CGRect {
         windowAnimator.destination(for: element) ?? element.frame
+    }
+
+    /// The delegate for a move, or nil when no feature customizes it.
+    func moveDelegate(for request: WindowMoveRequest) -> WindowManagerDelegate? {
+        for provider in delegateProviders {
+            if let delegate = provider.delegate(for: request) { return delegate }
+        }
+        return nil
     }
 
     func recordAction(windowId: CGWindowID?,
@@ -85,155 +110,122 @@ class WindowManager {
     }
 
     func execute(_ parameters: ExecutionParameters) {
-        var completionDeferred = false
-        defer { if !completionDeferred { parameters.completion?() } }
+        // Completion fires exactly once: here, unless a placement or restore took it over.
+        var handedOff = false
+        defer { if !handedOff { parameters.completion?() } }
         guard coordinator.canContinue, !coordinator.isOperationInProgress else { return }
-        hideSizeConstraintWarning()
+        sizeConstraint.hideWarning()
         resetDirectionalTilingIfNeeded(for: parameters)
 
-        guard let frontmostWindowElement = parameters.windowElement ?? AccessibilityElement.getFrontWindowElement()
-        else {
-            NSSound.beep()
-            return
-        }
+        guard let windowElement = parameters.windowElement ?? AccessibilityElement.getFrontWindowElement()
+        else { return reject(parameters) }
 
         // The window id can be unavailable when macOS stops vending window info
         // after a session transition (#640). Actions still execute; only
         // window-id-keyed history is skipped.
-        let windowId = parameters.windowId ?? frontmostWindowElement.getWindowId()
+        let windowId = parameters.windowId ?? windowElement.getWindowId()
 
+        if parameters.action == .restore {
+            handedOff = restore(windowElement, windowId: windowId, parameters: parameters)
+            return
+        }
+
+        guard let move = planMove(windowElement, windowId: windowId, parameters: parameters),
+              !finishIfAlreadyAchieved(move)
+        else { return }
+
+        handedOff = true
+        perform(move)
+    }
+
+    /// Tells the user an action can't be carried out.
+    private func reject(_ parameters: ExecutionParameters, reason: String? = nil) {
+        NSSound.beep()
+        if let reason { Logger.log(reason) }
+    }
+
+    // MARK: - Planning
+
+    /// Everything about a move that is settled before any frame is written.
+    private struct PlannedMove {
+        let parameters: ExecutionParameters
+        let windowElement: AccessibilityElement
+        let windowId: CGWindowID?
+        /// The window's logical frame in AX coordinates: a pending animation's destination, or its frame.
+        let currentWindowRect: CGRect
+        let currentNormalizedRect: CGRect
+        let pendingDestination: CGRect?
+        let sourceScreens: UsableScreens
+        let ignoreTodo: Bool
+        let calcResult: WindowCalculationResult
+        let visibleFrameOfDestinationScreen: CGRect
+        let isFixedSize: Bool
+        let isMovedAcrossDisplays: Bool
+        let placementAction: WindowAction
+        let continuesDirectionalSequence: Bool
+        let delegate: WindowManagerDelegate?
+        let result: ResultParameters
+
+        func complete() { parameters.completion?() }
+    }
+
+    /// Returns nil, after beeping, when the action can't be applied to this window.
+    private func planMove(_ windowElement: AccessibilityElement, windowId: CGWindowID?,
+                          parameters: ExecutionParameters) -> PlannedMove? {
         let action = parameters.action
-        
-        if action == .restore {
-            guard let windowId else {
-                NSSound.beep()
-                return
-            }
-            if var restoreRect = windowHistory.restoreRects[windowId] {
-                guard restoreRect.isFiniteAndNonEmpty,
-                      let screens = screenDetection.detectScreens(using: frontmostWindowElement) else { return }
-                let originalScreen = screenDetection.screenContaining(restoreRect, screens: screens.screensOrdered)
-                let restoreScreen = originalScreen ?? screens.currentScreen
-                if originalScreen == nil {
-                    // Saved history can refer to a display that was unplugged.
-                    // Keep the restored window reachable on the current display.
-                    let bounds = restoreScreen.adjustedVisibleFrame(TodoManager.isTodoWindow(windowId)).screenFlipped
-                    guard bounds.isFiniteAndNonEmpty else { return }
-                    restoreRect.size.width = min(restoreRect.width, bounds.width)
-                    restoreRect.size.height = min(restoreRect.height, bounds.height)
-                    restoreRect.origin.x = min(max(restoreRect.minX, bounds.minX), bounds.maxX - restoreRect.width)
-                    restoreRect.origin.y = min(max(restoreRect.minY, bounds.minY), bounds.maxY - restoreRect.height)
-                }
-                executionID &+= 1
-                let currentExecutionID = executionID
-                completionDeferred = true
-                if WindowAnimator.enabled, frontmostWindowElement.isResizable() {
-                    windowAnimator.animate(frontmostWindowElement, to: restoreRect, profile: parameters.source == .keyboardShortcut ? .keyboard : .standard, cancellation: parameters.cancellation) { [weak self] frame in
-                        defer { parameters.completion?() }
-                        guard let self, self.executionID == currentExecutionID,
-                              self.coordinator.canContinue, !self.coordinator.isOperationInProgress,
-                              self.screenDetection.isAvailable(restoreScreen) else { return }
-                        // A completed animation has already placed the real window.
-                        if frame.isNull { frontmostWindowElement.setFrame(restoreRect) }
-                    }
-                } else {
-                    WindowAnimator.shared.cancel(for: frontmostWindowElement)
-                    windowAnimator.afterPendingWrites(cancellation: parameters.cancellation) { [weak self] in
-                        defer { parameters.completion?() }
-                        guard let self, self.executionID == currentExecutionID,
-                              self.coordinator.canContinue, !self.coordinator.isOperationInProgress,
-                              self.screenDetection.isAvailable(restoreScreen) else { return }
-                        frontmostWindowElement.setFrame(restoreRect)
-                    }
-                }
-            }
-            windowHistory.lastRectangleActions.removeValue(forKey: windowId)
-            return
+
+        guard let screens = screenSelector.screens(for: windowElement, windowId: windowId, parameters: parameters) else {
+            reject(parameters, reason: "Unable to obtain usable screens")
+            return nil
         }
-        
-        // An explicit screen (display cycling) or the cursor screen controls the
-        // calculation, but neither necessarily contains the window before it moves.
-        let sourceScreens = screenDetection.detectScreens(using: frontmostWindowElement)
-        var screens: UsableScreens?
-        if let screen = parameters.screen {
-            guard screenDetection.isAvailable(screen) else { return }
-            screens = parameters.source == .titleBar
-            ? screenDetection.detectScreens(at: screen)
-            : UsableScreens(currentScreen: screen, numScreens: 1)
-        } else {
-            screens = Defaults.useCursorScreenDetection.enabled
-            ? screenDetection.detectScreensAtCursor()
-            : sourceScreens
-        }
-        
-        guard let usableScreens = screens, let sourceScreens else {
-            NSSound.beep()
-            Logger.log("Unable to obtain usable screens")
-            return
-        }
-        
-        let pendingDestination = windowAnimator.destination(for: frontmostWindowElement)
-        let currentWindowRect = pendingDestination ?? frontmostWindowElement.frame
-        
-        var lastRectangleAction = windowId.flatMap { windowHistory.lastRectangleActions[$0] }
-        
-        let windowMovedExternally = currentWindowRect != lastRectangleAction?.rect
-        
-        if windowMovedExternally {
+        let usableScreens = screens.usable
+        let sourceScreens = screens.source
+
+        let pendingDestination = windowAnimator.destination(for: windowElement)
+        let currentWindowRect = pendingDestination ?? windowElement.frame
+
+        var lastRectangleAction = reconcileHistory(windowId: windowId, currentWindowRect: currentWindowRect,
+                                                   updateRestoreRect: parameters.updateRestoreRect)
+        if screens.forgetsLastAction, let windowId {
             lastRectangleAction = nil
-            if let windowId {
-                windowHistory.lastRectangleActions.removeValue(forKey: windowId)
-            }
+            windowHistory.lastRectangleActions.removeValue(forKey: windowId)
         }
-        
-        if parameters.updateRestoreRect, let windowId {
-            if windowHistory.restoreRects[windowId] == nil
-                || windowMovedExternally {
-                windowHistory.restoreRects[windowId] = currentWindowRect
-            }
-        }
-        
+
         let ignoreTodo = windowId.map { TodoManager.isTodoWindow($0) } ?? false
-        
-        if frontmostWindowElement.isSheet == true
+
+        if windowElement.isSheet == true
             || !currentWindowRect.isFiniteAndNonEmpty
             || !usableScreens.frameOfCurrentScreen.isFiniteAndNonEmpty
             || !usableScreens.currentScreen.adjustedVisibleFrame(ignoreTodo).isFiniteAndNonEmpty {
-            NSSound.beep()
-            Logger.log("Window is not snappable or usable screen is not valid")
-            return
+            reject(parameters, reason: "Window is not snappable or usable screen is not valid")
+            return nil
         }
-        
+
         let currentNormalizedRect = currentWindowRect.screenFlipped
         let currentWindow = Window(id: windowId, rect: currentNormalizedRect)
-        
+
         let windowCalculation = WindowCalculationFactory.calculationsByAction[action]
-        
+
         let calculationParams = WindowCalculationParameters(window: currentWindow, usableScreens: usableScreens, action: action, lastAction: lastRectangleAction, ignoreTodo: ignoreTodo)
         let directionalMove = directionalHalfTiling.calculate(calculationParams, source: parameters.source)
         guard var calcResult = directionalMove?.calculation ?? windowCalculation?.calculate(calculationParams) else {
-            NSSound.beep()
-            Logger.log("Nil calculation result")
-            return
+            reject(parameters, reason: "Nil calculation result")
+            return nil
         }
-        
+
         let isReposition = directionalMove?.isReposition == true
         let placementAction: WindowAction = isReposition ? .center : action
-        let gapsApplicable: Dimension = directionalMove == nil ? calcResult.resultingAction.gapsApplicable : .both
-        
-        if !isReposition, Defaults.gapSize.value > 0, gapsApplicable != .none {
-            let gapSharedEdges = calcResult.resultingSubAction?.gapSharedEdge ?? calcResult.resultingAction.gapSharedEdge
-            
-            calcResult.rect = GapCalculation.applyGaps(calcResult.rect, dimension: gapsApplicable, sharedEdges: gapSharedEdges, gapSize: Defaults.gapSize.value, skipTopGap: Defaults.skipGapTopEdge.enabled)
-        }
-
-        if !isReposition, Defaults.cyclingOverlapOffset.userEnabled, action.overlapOffsetApplies {
-            calcResult.rect = OverlapOffsetGeometry.applyOverlapOffsetIfNeeded(calcResult.rect, windowId: windowId, screen: calcResult.screen)
-        }
-
-        // Continue from the live frame (or pending animation target) on the untouched axis,
-        // including any adjustments made by the window or cooperative resizing.
         if let directionalMove {
+            if !isReposition, Defaults.gapSize.value > 0 {
+                let gapSharedEdges = calcResult.resultingSubAction?.gapSharedEdge ?? calcResult.resultingAction.gapSharedEdge
+                calcResult.rect = GapCalculation.applyGaps(calcResult.rect, dimension: .both, sharedEdges: gapSharedEdges,
+                                                           gapSize: Defaults.gapSize.value, skipTopGap: Defaults.skipGapTopEdge.enabled)
+            }
+            if !isReposition {
+                OverlapOffsetTargetAdjuster().adjust(&calcResult, action: action, windowId: windowId)
+            }
+
+            // Continue from the live frame or pending target on the axis that did not change.
             switch directionalMove.preservedDimension {
             case .horizontal:
                 calcResult.rect.origin.x = currentNormalizedRect.minX
@@ -244,131 +236,262 @@ class WindowManager {
             default:
                 break
             }
+        } else {
+            for adjuster in targetAdjusterChain {
+                adjuster.adjust(&calcResult, action: action, windowId: windowId)
+            }
         }
 
+        // Derived from the adjusted target, and deliberately not recomputed after a delegate revises it.
         let willResize = placementAction.resizes || calcResult.rect.size != currentNormalizedRect.size
-        let isFixedSize = (!frontmostWindowElement.isResizable() && willResize) || frontmostWindowElement.isSystemDialog == true
+        let isFixedSize = (!windowElement.isResizable() && willResize) || windowElement.isSystemDialog == true
         let visibleFrameOfDestinationScreen = calcResult.resultingScreenFrame ?? calcResult.screen.adjustedVisibleFrame(ignoreTodo)
         let isMovedAcrossDisplays = sourceScreens.currentScreen != calcResult.screen
-        
+
         let cooperativeAction = directionalMove == nil ? action : directionalMove?.cooperativeAction
-        let cooperativeMove = cooperativeAction.flatMap { cooperativeAction in
-            cooperativeResize?.beginMove(WindowMoveRequest(calcResult: calcResult,
-                                                           windowId: windowId,
-                                                           isFixedSize: isFixedSize,
-                                                           minimumSize: frontmostWindowElement.minimumSize,
-                                                           action: cooperativeAction,
-                                                           source: parameters.source,
-                                                           currentFrame: currentNormalizedRect,
-                                                           screenFrame: visibleFrameOfDestinationScreen,
-                                                           destinationScreenIsCurrentScreen: !isMovedAcrossDisplays,
-                                                           lastRectangleAction: lastRectangleAction,
-                                                           allowsCycleLookAhead: directionalMove == nil))
-        }
-        
-        if let cooperativeMove {
-            calcResult = cooperativeMove.calcResult
-        }
-
-        let resultParameters = ResultParameters(windowId: windowId,
-                                                action: placementAction,
-                                                windowElement: frontmostWindowElement,
-                                                calcResult: calcResult,
-                                                usableScreens: sourceScreens,
-                                                visibleFrameOfScreen: visibleFrameOfDestinationScreen,
+        let delegate = cooperativeAction.flatMap { cooperativeAction in
+            moveDelegate(for: WindowMoveRequest(calcResult: calcResult,
+                                                windowId: windowId,
+                                                isFixedSize: isFixedSize,
+                                                windowElement: windowElement,
+                                                action: cooperativeAction,
                                                 source: parameters.source,
-                                                isFixedSize: isFixedSize)
-
-        if pendingDestination == nil && (cooperativeMove?.placement?.isAlreadyAchieved() ?? currentNormalizedRect.equalTo(calcResult.rect)) {
-            Logger.log("Window is already at its target frame")
-            recordAction(windowId: windowId, resultingRect: currentWindowRect, action: calcResult.resultingAction, subAction: calcResult.resultingSubAction)
-
-            return
+                                                currentFrame: currentNormalizedRect,
+                                                screenFrame: visibleFrameOfDestinationScreen,
+                                                sourceScreens: sourceScreens,
+                                                destinationScreenIsCurrentScreen: !isMovedAcrossDisplays,
+                                                lastRectangleAction: lastRectangleAction,
+                                                allowsCycleLookAhead: directionalMove == nil))
         }
 
+        if let delegate {
+            calcResult = delegate.calcResult
+        }
 
+        guard screenDetection.isAvailable(calcResult.screen) else { return nil }
+        let result = ResultParameters(windowId: windowId,
+                                      action: placementAction,
+                                      windowElement: windowElement,
+                                      calcResult: calcResult,
+                                      usableScreens: sourceScreens,
+                                      visibleFrameOfScreen: visibleFrameOfDestinationScreen,
+                                      source: parameters.source,
+                                      isFixedSize: isFixedSize)
+
+        return PlannedMove(parameters: parameters,
+                           windowElement: windowElement,
+                           windowId: windowId,
+                           currentWindowRect: currentWindowRect,
+                           currentNormalizedRect: currentNormalizedRect,
+                           pendingDestination: pendingDestination,
+                           sourceScreens: sourceScreens,
+                           ignoreTodo: ignoreTodo,
+                           calcResult: calcResult,
+                           visibleFrameOfDestinationScreen: visibleFrameOfDestinationScreen,
+                           isFixedSize: isFixedSize,
+                           isMovedAcrossDisplays: isMovedAcrossDisplays,
+                           placementAction: placementAction,
+                           continuesDirectionalSequence: directionalMove?.continuesSequence == true,
+                           delegate: delegate,
+                           result: result)
+    }
+
+    /// Forgets history for a window moved since Rectangle last placed it, and saves its restore rect.
+    /// - Returns: The last action, if it still describes the window
+    private func reconcileHistory(windowId: CGWindowID?, currentWindowRect: CGRect,
+                                  updateRestoreRect: Bool) -> RectangleAction? {
+        var lastRectangleAction = windowId.flatMap { windowHistory.lastRectangleActions[$0] }
+
+        let windowMovedExternally = currentWindowRect != lastRectangleAction?.rect
+
+        if windowMovedExternally {
+            lastRectangleAction = nil
+            if let windowId {
+                windowHistory.lastRectangleActions.removeValue(forKey: windowId)
+            }
+        }
+
+        if updateRestoreRect, let windowId {
+            if windowHistory.restoreRects[windowId] == nil
+                || windowMovedExternally {
+                windowHistory.restoreRects[windowId] = currentWindowRect
+            }
+        }
+
+        return lastRectangleAction
+    }
+
+    /// Returns true when the window is already where the move would put it, recording that as the action.
+    private func finishIfAlreadyAchieved(_ move: PlannedMove) -> Bool {
+        // The delegate's check records state, so it only runs without a pending destination.
+        guard move.pendingDestination == nil,
+              move.delegate?.isAlreadyAchieved() ?? move.currentNormalizedRect.equalTo(move.calcResult.rect)
+        else { return false }
+
+        Logger.log("Window is already at its target frame")
+        recordAction(windowId: move.windowId, resultingRect: move.currentWindowRect,
+                     action: move.calcResult.resultingAction, subAction: move.calcResult.resultingSubAction)
+        return true
+    }
+
+    // MARK: - Supersession
+
+    /// Supersedes any pending placement or restore; only the newest one may still write frames.
+    private func nextExecutionID() -> Int {
+        executionID &+= 1
+        return executionID
+    }
+
+    private func isCurrent(_ id: Int, on screen: NSScreen) -> Bool {
+        executionID == id && coordinator.canContinue && !coordinator.isOperationInProgress
+            && screenDetection.isAvailable(screen)
+    }
+
+    // MARK: - Restore
+
+    /// - Returns: Whether a deferred restore took over calling the completion
+    private func restore(_ windowElement: AccessibilityElement, windowId: CGWindowID?,
+                         parameters: ExecutionParameters) -> Bool {
+        guard let windowId else {
+            reject(parameters)
+            return false
+        }
+        var handedOff = false
+        if var restoreRect = windowHistory.restoreRects[windowId] {
+            guard restoreRect.isFiniteAndNonEmpty,
+                  let screens = screenDetection.detectScreens(using: windowElement) else { return false }
+            let originalScreen = screenDetection.screenContaining(restoreRect, screens: screens.screensOrdered)
+            let restoreScreen = originalScreen ?? screens.currentScreen
+            if originalScreen == nil {
+                // Saved history can refer to a display that was unplugged.
+                // Keep the restored window reachable on the current display.
+                let bounds = restoreScreen.adjustedVisibleFrame(TodoManager.isTodoWindow(windowId)).screenFlipped
+                guard bounds.isFiniteAndNonEmpty else { return false }
+                restoreRect.size.width = min(restoreRect.width, bounds.width)
+                restoreRect.size.height = min(restoreRect.height, bounds.height)
+                restoreRect.origin.x = min(max(restoreRect.minX, bounds.minX), bounds.maxX - restoreRect.width)
+                restoreRect.origin.y = min(max(restoreRect.minY, bounds.minY), bounds.maxY - restoreRect.height)
+            }
+            guard screenDetection.isAvailable(restoreScreen) else { return false }
+            let currentExecutionID = nextExecutionID()
+            handedOff = true
+            let animation = WindowMoveAnimation.forRestore(to: restoreRect, of: windowElement, source: parameters.source)
+            place(windowElement, animation: animation, cancellation: parameters.cancellation) { [weak self] animatedFrame in
+                defer { parameters.completion?() }
+                guard let self, self.isCurrent(currentExecutionID, on: restoreScreen), animatedFrame == nil else { return }
+                windowElement.setFrame(restoreRect)
+            }
+        }
+        windowHistory.lastRectangleActions.removeValue(forKey: windowId)
+        return handedOff
+    }
+
+    // MARK: - Placement
+
+    /// A planned move that has been accepted and now owns its completion.
+    private struct ActivePlacement {
+        let move: PlannedMove
+        let executionID: Int
+        let animated: Bool
+    }
+
+    /// The cross-display retries: one straight away, then one once macOS has settled the window.
+    private static let crossDisplayRetries: [(delay: DispatchTimeInterval?, message: String)] = [
+        (nil, "Window size wasn't applied perfectly across displays. Trying again."),
+        (.milliseconds(25), "Final attempt to adjust across displays.")
+    ]
+
+    private func perform(_ move: PlannedMove) {
         // Only an accepted move supersedes the prior completion. A rejected or
         // already-achieved request must not discard an animation's needed fallback.
         // A matching logical target is still pending, so it continues through here.
-        executionID &+= 1
-        let currentExecutionID = executionID
+        let calcResult = move.calcResult
+        let animation = WindowMoveAnimation.forMove(of: move.windowElement, action: move.placementAction, calcResult: calcResult,
+                                                    screenFrame: move.visibleFrameOfDestinationScreen,
+                                                    isFixedSize: move.isFixedSize,
+                                                    isMovedAcrossDisplays: move.isMovedAcrossDisplays,
+                                                    source: move.parameters.source)
+        let placement = ActivePlacement(move: move, executionID: nextExecutionID(), animated: animation != nil)
 
-        let animated = WindowAnimator.enabled && !isFixedSize
-            && (!isMovedAcrossDisplays || parameters.source == .dragToSnap)
-        
-        let completeMove = { [self] (animatedFrame: CGRect?) in
-            var waitsForRetry = false
-            defer { if !waitsForRetry { parameters.completion?() } }
-            guard executionID == currentExecutionID, coordinator.canContinue, !coordinator.isOperationInProgress,
-                  screenDetection.isAvailable(calcResult.screen) else { return }
-            // The worker already verified an animated frame. A second AX read on
-            // main can stall if the target becomes busy after completion.
-            var resultingRect = animatedFrame
-                ?? cooperativeMove?.placement?.place(result: resultParameters) { moveWindow(toRect: $0, result: $1) }
-                ?? apply(result: resultParameters)
-
-            if isMovedAcrossDisplays {
-                if calcResult.rect.size != resultingRect.size {
-                    Logger.log("Window size wasn't applied perfectly across displays. Trying again.")
-                    resultingRect = apply(result: resultParameters)
-
-                    if calcResult.rect.size != resultingRect.size {
-                        Logger.log("Final attempt to adjust across displays.")
-                        waitsForRetry = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak self] in
-                            defer { parameters.completion?() }
-                            guard let self, self.executionID == currentExecutionID,
-                                  self.coordinator.canContinue, !self.coordinator.isOperationInProgress,
-                                  self.screenDetection.isAvailable(calcResult.screen) else { return }
-                            let finalRect = self.apply(result: resultParameters)
-                            self.windowMovedAcrossDisplays(windowElement: frontmostWindowElement, resultingRect: finalRect,
-                                                           preservesFocus: parameters.preservesFocus)
-                            self.postProcess(result: resultParameters, resultingRect: finalRect, incrementCount: !animated)
-                        }
-                        return
-                    }
-                }
-                windowMovedAcrossDisplays(windowElement: frontmostWindowElement, resultingRect: resultingRect,
-                                          preservesFocus: parameters.preservesFocus)
-            }
-
-            if !isMovedAcrossDisplays {
-                if directionalMove?.continuesSequence != true {
-                    cooperativeMove?.cleanUp(resultingRect: resultingRect,
-                                             screenFrame: sourceScreens.currentScreen.adjustedVisibleFrame(ignoreTodo))
-                }
-                if animatedFrame == nil {
-                    resultingRect = frontmostWindowElement.frame
-                }
-            }
-
-            postProcess(result: resultParameters, resultingRect: resultingRect, incrementCount: !animated)
-
-        }
-        
-        completionDeferred = true
-        if animated {
-            recordAction(windowId: windowId, resultingRect: calcResult.rect.screenFlipped,
+        if animation != nil {
+            // Recorded up front so a repeat press during the animation continues the cycle.
+            // `finish` then records the achieved frame without counting the action again.
+            recordAction(windowId: move.windowId, resultingRect: calcResult.rect.screenFlipped,
                          action: calcResult.resultingAction, subAction: calcResult.resultingSubAction)
-            let placement = WindowAnimationPlacement(
-                screenFrame: visibleFrameOfDestinationScreen.screenFlipped,
-                sharedEdges: placementAction.resizes ? Defaults.moveFixedSizeToEdge.value.alignmentEdges(
-                    for: calcResult.initialRect.screenFlipped, in: visibleFrameOfDestinationScreen.screenFlipped) : nil,
-                constrainToScreen: !(placementAction.allowedToExtendOutsideCurrentScreenArea && !NSScreen.screensHaveSeparateSpaces),
-                gap: CGFloat(Defaults.gapSize.value))
-            windowAnimator.animate(frontmostWindowElement,
-                                   to: calcResult.rect.screenFlipped,
-                                   releasedSnap: parameters.source == .dragToSnap, placement: placement,
-                                   profile: parameters.source == .keyboardShortcut ? .keyboard : .standard,
-                                   cancellation: parameters.cancellation) { frame in
-                completeMove(frame.isNull ? nil : frame)
-            }
-        } else {
-            windowAnimator.cancel(for: frontmostWindowElement)
-            windowAnimator.afterPendingWrites(cancellation: parameters.cancellation) {
-                completeMove(nil)
-            }
         }
+
+        place(move.windowElement, animation: animation,
+              cancellation: move.parameters.cancellation) { [self] animatedFrame in
+            completePlacement(placement, animatedFrame: animatedFrame)
+        }
+    }
+
+    /// Runs `completion` straight away in the usual case. Only an animation, or a placement that
+    /// must wait for an earlier animation to stop writing, goes through the animator.
+    /// - Parameter completion: Receives the frame an animation achieved, or nil to write the frame
+    private func place(_ windowElement: AccessibilityElement, animation: WindowMoveAnimation?,
+                       cancellation: (() -> Void)?, completion: @escaping (CGRect?) -> Void) {
+        guard animation != nil || !windowAnimator.isIdle else { return completion(nil) }
+        windowAnimator.place(windowElement, animation: animation, cancellation: cancellation, completion: completion)
+    }
+
+    /// Places the window, unless an animation already did, then settles it. Every path ends in one completion.
+    private func completePlacement(_ placement: ActivePlacement, animatedFrame: CGRect?) {
+        let move = placement.move
+        guard isCurrent(placement.executionID, on: move.calcResult.screen) else { return move.complete() }
+
+        // The worker already verified an animated frame. A second AX read on
+        // main can stall if the target becomes busy after completion.
+        let resultingRect = animatedFrame
+            ?? move.delegate?.place(result: move.result) { moveWindow(toRect: $0, result: $1) }
+            ?? apply(result: move.result)
+
+        if move.isMovedAcrossDisplays {
+            settleAcrossDisplays(placement, resultingRect: resultingRect, retries: Self.crossDisplayRetries[...])
+        } else {
+            settleOnSourceScreen(placement, resultingRect: resultingRect, animatedFrame: animatedFrame)
+        }
+    }
+
+    /// Reapplies the target while macOS hasn't given the window its size on the new display.
+    private func settleAcrossDisplays(_ placement: ActivePlacement, resultingRect: CGRect,
+                                      retries: ArraySlice<(delay: DispatchTimeInterval?, message: String)>) {
+        let move = placement.move
+        guard move.calcResult.rect.size != resultingRect.size, let retry = retries.first else {
+            windowMovedAcrossDisplays(windowElement: move.windowElement, windowId: move.windowId,
+                                      resultingRect: resultingRect, destination: move.calcResult.screen,
+                                      preservesFocus: move.parameters.preservesFocus)
+            return finish(placement, resultingRect: resultingRect)
+        }
+
+        Logger.log(retry.message)
+        let reapply = { [weak self] in
+            guard let self, self.isCurrent(placement.executionID, on: move.calcResult.screen) else { return move.complete() }
+            self.settleAcrossDisplays(placement, resultingRect: self.apply(result: move.result),
+                                      retries: retries.dropFirst())
+        }
+        if let delay = retry.delay {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: reapply)
+        } else {
+            reapply()
+        }
+    }
+
+    private func settleOnSourceScreen(_ placement: ActivePlacement, resultingRect: CGRect, animatedFrame: CGRect?) {
+        let move = placement.move
+        if !move.continuesDirectionalSequence {
+            move.delegate?.moveDidSettle(resultingRect: resultingRect,
+                                         screenFrame: move.sourceScreens.currentScreen.adjustedVisibleFrame(move.ignoreTodo))
+        }
+        // A delegate's cleanup can move the focused window too, so read where it ended up.
+        // Otherwise the placement's own read, or the animation's verified frame, still holds.
+        let settledRect = move.delegate != nil && animatedFrame == nil ? move.windowElement.frame : resultingRect
+        finish(placement, resultingRect: settledRect)
+    }
+
+    private func finish(_ placement: ActivePlacement, resultingRect: CGRect) {
+        postProcess(result: placement.move.result, resultingRect: resultingRect, incrementCount: !placement.animated)
+        placement.move.complete()
     }
 
     
@@ -391,25 +514,34 @@ class WindowManager {
         }
     }
     
-    func windowMovedAcrossDisplays(windowElement: AccessibilityElement, resultingRect: CGRect, preservesFocus: Bool) {
+    func windowMovedAcrossDisplays(windowElement: AccessibilityElement, windowId: CGWindowID?,
+                                   resultingRect: CGRect, destination: NSScreen, preservesFocus: Bool) {
         if !preservesFocus {
             windowElement.bringToFront(force: true)
         }
         
-        if Defaults.moveCursorAcrossDisplays.userEnabled {
-            CGWarpMouseCursorPosition(resultingRect.centerPoint)
+        if Defaults.moveCursorAcrossDisplays.userEnabled,
+           screenSelector.shouldMoveCursorAcrossDisplays(onto: destination) {
+            moveCursor(to: resultingRect.centerPoint, onto: destination, windowId: windowId)
         }
+    }
+
+    private func moveCursor(to point: CGPoint, onto screen: NSScreen, windowId: CGWindowID?) {
+        warpCursor(to: point)
+        screenSelector.didMoveCursor(onto: screen, windowId: windowId)
+    }
+
+    func warpCursor(to point: CGPoint) {
+        CGWarpMouseCursorPosition(point)
     }
 
     func postProcess(result: ResultParameters, resultingRect: CGRect, incrementCount: Bool = true) {
         let calcResult = result.calcResult
 
-        if WindowSizeConstraint.isExceeded(requested: calcResult.rect, actual: resultingRect, action: result.action) {
-            showSizeConstraintWarning(on: calcResult.screen)
-        }
+        sizeConstraint.warnIfExceeded(result, resultingRect: resultingRect)
         
         if Defaults.moveCursor.userEnabled, result.source == .keyboardShortcut {
-            CGWarpMouseCursorPosition(resultingRect.centerPoint)
+            moveCursor(to: resultingRect.centerPoint, onto: calcResult.screen, windowId: result.windowId)
         }
         
         recordAction(windowId: result.windowId, resultingRect: resultingRect, action: calcResult.resultingAction, subAction: calcResult.resultingSubAction, incrementCount: incrementCount)
@@ -424,7 +556,7 @@ class WindowManager {
                 evidence["restore"] = [restore.minX, restore.minY, restore.width, restore.height]
             }
         }
-        WindowAnimationDiagnostics.event("window-action-achieved", fields: evidence)
+        DiagnosticTrace.event("window-action-achieved", fields: evidence)
         Notification.Name.windowActionCompleted.post()
         
         if Logger.logging {
@@ -439,18 +571,6 @@ class WindowManager {
             }
             Logger.log(logItems.joined(separator: ", "))
         }
-    }
-
-    func showSizeConstraintWarning(on screen: NSScreen) {
-        guard Defaults.showMinimumWindowSizeWarning.userEnabled else { return }
-        if windowSizeWarning == nil {
-            windowSizeWarning = WindowSizeWarning()
-        }
-        windowSizeWarning?.show(on: screen)
-    }
-
-    func hideSizeConstraintWarning() {
-        windowSizeWarning?.hide()
     }
 }
 

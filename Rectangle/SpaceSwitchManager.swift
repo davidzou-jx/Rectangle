@@ -103,7 +103,7 @@ final class SpaceSwitchManager: SpaceActionExecuting {
          gestureInputMonitor: SpacePhysicalInputMonitoring = SpacePhysicalInputMonitor(ignoringEvent: SpaceSwitchShortcutPolicy.shared.matches),
          eventPoster: DisplaySpaceSwitchEventPosting = CoreGraphicsDisplaySpaceSwitchEventPoster(),
          workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
-         missionControlActive: @escaping () -> Bool = { WindowAnimationInterruptionPolicy.missionControlActive }) {
+         missionControlActive: @escaping () -> Bool = { MissionControl.isActive }) {
         self.activation = activation
         self.coordinator = coordinator
         self.topologyProvider = topologyProvider

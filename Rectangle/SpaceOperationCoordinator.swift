@@ -26,7 +26,7 @@ final class SpaceOperationCoordinator {
     private var sessionActive = true
     private var awake = true
 
-    init(environmentIsSafe: @escaping () -> Bool = { !WindowAnimationInterruptionPolicy.missionControlActive },
+    init(environmentIsSafe: @escaping () -> Bool = { !MissionControl.isActive },
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
          quietPeriod: TimeInterval = 0.15,

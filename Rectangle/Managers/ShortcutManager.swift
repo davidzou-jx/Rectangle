@@ -38,6 +38,7 @@ class ShortcutManager {
     private let displayFocusManager: DisplayFocusManager
     private let spaceManager: SpaceActionExecuting
     private let spaceSwitcher: SpaceActionExecuting
+    private let screenSelector: ScreenSelector
     private let bindingStore: ShortcutBindingStore
     private let mouseButtonBindingStore: MouseButtonBindingStore
     private let notificationCenter: NotificationCenter
@@ -72,7 +73,7 @@ class ShortcutManager {
             return session?[kCGSessionOnConsoleKey] as? Bool ?? true
         },
         appDisabledProvider: @escaping () -> Bool = { ApplicationToggle.shortcutsDisabled },
-        missionControlActiveProvider: @escaping () -> Bool = { WindowAnimationInterruptionPolicy.missionControlActive },
+        missionControlActiveProvider: @escaping () -> Bool = { MissionControl.isActive },
         ignoreShortcutsInMissionControlProvider: @escaping () -> Bool = { Defaults.ignoreShortcutsInMissionControl.enabled },
         windowUnderCursorProvider: @escaping (MouseButtonPress) -> AccessibilityElement? = { press in
             AccessibilityElement.getWindowElementUnderCursor(at: press.location, eventWindowID: press.windowId)
@@ -90,6 +91,7 @@ class ShortcutManager {
         self.displayFocusManager = DisplayFocusManager(screenDetection: screenDetection)
         self.spaceManager = spaceManager
         self.spaceSwitcher = spaceSwitcher
+        self.screenSelector = ScreenSelector(screenDetection: screenDetection)
         self.bindingStore = bindingStore
         self.mouseButtonBindingStore = mouseButtonBindingStore
         self.notificationCenter = notificationCenter
@@ -305,6 +307,7 @@ class ShortcutManager {
 
             if !windowManager.canRepositionDirectionalTile(for: parameters, windowElement: windowElement, windowId: windowId),
                isRepeatAction(parameters: parameters, windowElement: windowElement, windowId: windowId),
+               !screenSelector.cursorChangedDisplay(for: windowId),
                RepeatedMaximizeRestore.restoreRect(for: parameters.action, windowId: windowId, windowRect: windowManager.logicalFrame(for: windowElement)) == nil {
                 if let screen = screenDetection.detectScreens(using: windowElement)?.adjacentScreens?.next{
                     parameters = ExecutionParameters(parameters.action, updateRestoreRect: parameters.updateRestoreRect, screen: screen, windowElement: windowElement, windowId: windowId, source: parameters.source, preservesFocus: parameters.preservesFocus, completion: parameters.completion, cancellation: parameters.cancellation)
@@ -351,7 +354,7 @@ class ShortcutManager {
             return
         }
 
-        let logicalFrame = windowManager.logicalFrame(for: windowElement)
+        let logicalFrame = windowElement.logicalFrame
         let lastAction = AppDelegate.windowHistory.lastRectangleActions[windowId]
         if ShortcutCycle.isStale(lastAction: lastAction, currentWindowRect: logicalFrame) {
             AppDelegate.windowHistory.lastRectangleActions.removeValue(forKey: windowId)
@@ -416,7 +419,7 @@ class ShortcutManager {
     private func isRepeatAction(parameters: ExecutionParameters, windowElement: AccessibilityElement, windowId: CGWindowID) -> Bool {
 
         if parameters.action == .maximize {
-            if screenDetection.detectScreens(using: windowElement)?.currentScreen.visibleFrame.size == windowManager.logicalFrame(for: windowElement).size {
+            if screenDetection.detectScreens(using: windowElement)?.currentScreen.visibleFrame.size == windowElement.logicalFrame.size {
                 return true
             }
         }
