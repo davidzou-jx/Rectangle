@@ -13,6 +13,36 @@ struct ManagedDisplaySpaceSwitch: Equatable {
 }
 
 extension ManagedSpaceTopology {
+    struct Space: Equatable {
+        let id: UInt64
+        let type: Int
+    }
+
+    struct Display {
+        let identifier: String
+        let current: UInt64
+        let spaces: [Space]
+    }
+
+    static func parse(_ raw: [[String: Any]]) -> [Display]? {
+        guard isValid(raw) else { return nil }
+        var displays = [Display]()
+        for entry in raw {
+            guard let identifier = entry["Display Identifier"] as? String,
+                  let current = entry["Current Space"] as? [String: Any],
+                  let currentID = (current["id64"] as? NSNumber)?.uint64Value,
+                  let entries = entry["Spaces"] as? [[String: Any]] else { return nil }
+            var spaces = [Space]()
+            for entry in entries {
+                guard let id = (entry["id64"] as? NSNumber)?.uint64Value,
+                      let type = (entry["type"] as? NSNumber)?.intValue else { return nil }
+                spaces.append(Space(id: id, type: type))
+            }
+            displays.append(Display(identifier: identifier, current: currentID, spaces: spaces))
+        }
+        return displays
+    }
+
     /// The inverse of desktop(number:in:), using the same numbering as numbered shortcuts.
     /// Native full-screen Spaces have no desktop number.
     static func currentDesktopNumber(on displayIdentifier: String, in displays: [[String: Any]]) -> Int? {
@@ -32,25 +62,19 @@ extension ManagedSpaceTopology {
     /// Desktop numbers span displays, but exclude native full-screen Spaces.
     /// Resolve a fresh ID each time: Mission Control can reorder/remove desktops.
     static func desktop(number: Int, in displays: [[String: Any]]) -> ManagedDisplaySpaceSwitch? {
-        guard number > 0, isValid(displays) else { return nil }
+        guard let layout = parse(displays) else { return nil }
+        return desktop(number: number, inLayout: layout)
+    }
+
+    static func desktop(number: Int, inLayout displays: [Display]) -> ManagedDisplaySpaceSwitch? {
+        guard number > 0 else { return nil }
         var ordinal = 0
         for display in displays {
-            guard let identifier = display["Display Identifier"] as? String,
-                  !identifier.isEmpty,
-                  let current = display["Current Space"] as? [String: Any],
-                  let source = (current["id64"] as? NSNumber)?.uint64Value,
-                  source != 0,
-                  let spaces = display["Spaces"] as? [[String: Any]],
-                  spaces.contains(where: { ($0["id64"] as? NSNumber)?.uint64Value == source }) else { return nil }
-            for space in spaces {
-                guard let type = (space["type"] as? NSNumber)?.intValue else { return nil }
-                if type != 0 { continue }
-                guard let destination = (space["id64"] as? NSNumber)?.uint64Value,
-                      destination != 0 else { return nil }
+            for space in display.spaces where space.type == 0 {
                 ordinal += 1
                 if ordinal == number {
-                    return ManagedDisplaySpaceSwitch(sourceID: source, destinationID: destination,
-                                                     displayIdentifier: identifier)
+                    return ManagedDisplaySpaceSwitch(sourceID: display.current, destinationID: space.id,
+                                                     displayIdentifier: display.identifier)
                 }
             }
         }
@@ -63,6 +87,7 @@ protocol ManagedDisplaySpaceActivating: AnyObject {
     func desktop(number: Int) -> ManagedDisplaySpaceSwitch?
     func currentSpace(on displayIdentifier: String) -> UInt64?
     func destinationIsVisible(_ target: ManagedDisplaySpaceSwitch) -> Bool?
+    /// False guarantees that no part of the switch was submitted.
     func activate(_ target: ManagedDisplaySpaceSwitch) -> Bool
 }
 
@@ -122,7 +147,8 @@ final class SkyLightDisplaySpaceActivation: ManagedDisplaySpaceActivating {
     }
 
     func destinationIsVisible(_ target: ManagedDisplaySpaceSwitch) -> Bool? {
-        guard currentSpace(on: target.displayIdentifier) == target.destinationID else { return false }
+        guard let current = currentSpace(on: target.displayIdentifier) else { return nil }
+        guard current == target.destinationID else { return false }
         if target.sourceID == target.destinationID { return true }
         guard let connection, let copySpacesForWindows,
               let visible = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
@@ -143,11 +169,10 @@ final class SkyLightDisplaySpaceActivation: ManagedDisplaySpaceActivating {
 
     func activate(_ target: ManagedDisplaySpaceSwitch) -> Bool {
         guard isAvailable, target.sourceID != 0, target.destinationID != 0,
-              currentSpace(on: target.displayIdentifier) == target.sourceID,
               let displays = SkyLightSpaceNeighborChecker.shared.managedDisplaySpaces(),
+              ManagedSpaceTopology.currentSpace(for: target.displayIdentifier, in: displays) == target.sourceID,
               let display = displays.first(where: { ($0["Display Identifier"] as? String) == target.displayIdentifier }),
               let spaces = display["Spaces"] as? [[String: Any]],
-              ManagedSpaceTopology.isValid(displays),
               spaces.contains(where: { ($0["id64"] as? NSNumber)?.uint64Value == target.destinationID })
         else { return false }
         if target.sourceID == target.destinationID { return true }
@@ -183,7 +208,35 @@ final class SkyLightDisplaySpaceActivation: ManagedDisplaySpaceActivating {
     }
 }
 
+/// Three independent visibility samples, paced from the start of each scan
+/// so time spent querying WindowServer counts toward the interval.
+struct SpaceSwitchConfirmation {
+    private var lastSampleTime: TimeInterval?
+    private var stableSamples = 0
+    var verified: Bool { stableSamples >= 3 }
+
+    func nextDelay(at now: TimeInterval) -> TimeInterval {
+        guard let lastSampleTime else { return 0.01 }
+        return max(0, lastSampleTime + 0.01 - now)
+    }
+
+    func canSample(at now: TimeInterval) -> Bool {
+        lastSampleTime == nil || nextDelay(at: now) <= 0.000001
+    }
+
+    mutating func record(visible: Bool, at now: TimeInterval) {
+        stableSamples = visible ? stableSamples + 1 : 0
+        lastSampleTime = visible ? now : nil
+    }
+}
+
 final class NumberedSpaceSwitcher: SpaceActionExecuting {
+    enum Outcome {
+        case verified
+        case rejected // Activation failed before submitting any operations.
+        case failed
+    }
+
     private let activation: ManagedDisplaySpaceActivating
     private let coordinator: SpaceOperationCoordinator
     private let scheduler: SpaceMoveScheduler
@@ -198,10 +251,9 @@ final class NumberedSpaceSwitcher: SpaceActionExecuting {
     private var interrupted = false
     private var recovering = false
     private var deadline: TimeInterval = 0
-    private var stableSamples = 0
-    private var lastSampleTime: TimeInterval?
+    private var confirmation = SpaceSwitchConfirmation()
     private var pollScheduled = false
-    private var completion: ((Bool) -> Void)?
+    private var completion: ((Outcome) -> Void)?
     private var ownershipIsValid: () -> Bool = { true }
     private var executionID: UInt64 = 0
     var isSpaceActionInProgress: Bool { operation != nil }
@@ -232,60 +284,65 @@ final class NumberedSpaceSwitcher: SpaceActionExecuting {
     func execute(parameters: ExecutionParameters) -> Bool {
         guard let number = parameters.action.desktopNumber else { return false }
         guard let target = activation.desktop(number: number) else { return true }
-        start(target, continuing: nil, ownershipIsValid: { true }, completion: nil)
+        start(target, continuing: nil, ownershipIsValid: { true }) { outcome in
+            if outcome == .rejected { NSSound.beep() }
+        }
         return true
     }
 
     func switchSpace(to target: ManagedDisplaySpaceSwitch,
                      continuing operation: SpaceOperationCoordinator.Operation,
                      ownershipIsValid: @escaping () -> Bool = { true },
-                     completion: @escaping (Bool) -> Void) {
+                     completion: @escaping (Outcome) -> Void) {
         start(target, continuing: operation, ownershipIsValid: ownershipIsValid, completion: completion)
     }
 
     private func start(_ target: ManagedDisplaySpaceSwitch,
                        continuing operation: SpaceOperationCoordinator.Operation?,
                        ownershipIsValid: @escaping () -> Bool,
-                       completion: ((Bool) -> Void)?) {
+                       completion: @escaping (Outcome) -> Void) {
         guard !isSpaceActionInProgress, !mousePressed(),
-              let operation = coordinator.begin(continuing: operation) else { completion?(false); return }
+              let operation = coordinator.begin(continuing: operation) else { completion(.failed); return }
         guard activation.isAvailable, accessibilityAuthorized() else {
             NSSound.beep()
             Logger.log("Direct desktop switching requires the bridged Space operations and Accessibility permission")
-            completion?(false)
+            completion(.failed)
             return
         }
-        guard target.sourceID != target.destinationID else { completion?(true); return }
+        guard target.sourceID != target.destinationID else { completion(.verified); return }
         self.operation = operation
         self.completion = completion
         self.ownershipIsValid = ownershipIsValid
         self.target = target
         interrupted = false
         recovering = false
-        stableSamples = 0
-        lastSampleTime = nil
+        confirmation = SpaceSwitchConfirmation()
         pollScheduled = false
         deadline = clock() + 1.5
         executionID &+= 1
-        inputMonitor.start { [weak self] in self?.interrupt() }
+        let id = executionID
+        inputMonitor.start { [weak self] in
+            guard let self, self.executionID == id else { return }
+            self.interrupt()
+        }
         guard activation.activate(target) else {
-            finish(success: false)
             Logger.log("Unable to submit the direct desktop switch")
-            NSSound.beep()
+            finish(interrupted ? .failed : .rejected)
             return
         }
-        scheduleConfirmation()
+        // Queue the first read immediately without blocking the key handler.
+        scheduleConfirmation(immediate: true)
     }
 
     // A submitted bridged operation cannot be cancelled. Retain its lease until
     // it settles, but discard queued intent and never undo the user's choice.
     func interrupt() { interrupted = true }
 
-    private func scheduleConfirmation() {
+    private func scheduleConfirmation(immediate: Bool = false) {
         guard isSpaceActionInProgress, !pollScheduled else { return }
         pollScheduled = true
         let id = executionID
-        scheduler(0.01) { [weak self] in
+        scheduler(immediate ? 0 : confirmation.nextDelay(at: clock())) { [weak self] in
             guard let self, self.isSpaceActionInProgress, self.executionID == id else { return }
             self.pollScheduled = false
             self.confirm()
@@ -301,24 +358,23 @@ final class NumberedSpaceSwitcher: SpaceActionExecuting {
         let current = activation.currentSpace(on: target.displayIdentifier)
         if let current, current != target.sourceID, current != target.destinationID {
             // Another switch owns this display now. Never switch it back.
-            finish(success: false)
+            finish(.failed)
             return
         }
         let now = clock()
-        if current == target.destinationID && activation.destinationIsVisible(target) == true {
-            // Multiple notifications in one run-loop turn are one sample.
-            if lastSampleTime.map({ now - $0 >= 0.01 - 0.000001 }) ?? true {
-                stableSamples += 1
-                lastSampleTime = now
-            }
-        } else {
-            stableSamples = 0
-            lastSampleTime = nil
+        if current == target.destinationID, !confirmation.canSample(at: now) {
+            scheduleConfirmation()
+            return
         }
-        if stableSamples >= 3 { finish(success: !recovering && !interrupted); return }
-        guard now < deadline else {
+        let visible = current == target.destinationID ? activation.destinationIsVisible(target) : nil
+        confirmation.record(visible: visible == true, at: now)
+        if confirmation.verified { finish(recovering || interrupted ? .failed : .verified); return }
+        // A late first positive sample still needs two spaced confirmations.
+        // Bound the grace period even if visibility keeps fluctuating.
+        guard now < deadline || (visible == true && now < deadline + 0.05) else {
             Logger.log("Direct desktop switch did not settle on its destination")
-            if !recovering, !interrupted, current == target.destinationID {
+            // An unavailable visibility read is not evidence of a partial switch.
+            if !recovering, !interrupted, visible == false {
                 // A partial Show/Hide/SetCurrent must not strand visible windows
                 // from two desktops. Restore only while our destination is current.
                 let original = target.reversed
@@ -326,22 +382,21 @@ final class NumberedSpaceSwitcher: SpaceActionExecuting {
                 // arrive from the activation call itself.
                 self.target = original
                 recovering = true
-                stableSamples = 0
-                lastSampleTime = nil
+                confirmation = SpaceSwitchConfirmation()
                 deadline = clock() + 1.5
                 if activation.activate(original) {
                     scheduleConfirmation()
                     return
                 }
             }
-            finish(success: false)
+            finish(.failed)
             NSSound.beep()
             return
         }
         scheduleConfirmation()
     }
 
-    private func finish(success: Bool) {
+    private func finish(_ outcome: Outcome) {
         inputMonitor.stop()
         let completion = self.completion
         self.completion = nil
@@ -349,7 +404,7 @@ final class NumberedSpaceSwitcher: SpaceActionExecuting {
         target = nil
         pollScheduled = false
         operation = nil
-        completion?(success)
+        completion?(outcome)
     }
 
     deinit {

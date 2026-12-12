@@ -125,7 +125,7 @@ defaults write com.knollsoft.Rectangle spaceSwitchModifierFlags -int 8650752
 
 The modifier value uses the same integers listed under [Only allow drag-to-snap when modifier keys are pressed](#only-allow-drag-to-snap-when-modifier-keys-are-pressed). Add the values for combined modifiers; `8650752` is Control plus Fn.
 
-These settings apply to window moves. **Switch to Next Space** and **Switch to Previous Space** prefer the direct backend for normal desktops and native full-screen Spaces, with a Dock gesture fallback when the direct backend is unavailable. In Mission Control, previous and next navigation use the Dock gesture to keep the overview open. Rapid presses still queue and stop at the first or last Space. Window-moving commands and numbered desktop switches remain blocked in Mission Control.
+These settings apply to window moves. **Switch to Next Space** and **Switch to Previous Space** prefer the direct backend for normal desktops and native full-screen Spaces. If the backend is unavailable or rejects the switch before submission, Rectangle checks that the original Space and display still match before using a Dock gesture. In Mission Control, previous and next navigation use the Dock gesture to keep the overview open. Rapid presses still queue and stop at the first or last Space. Window-moving commands and numbered desktop switches remain blocked in Mission Control.
 
 ## Adjust Behavior on Repeated Commands
 

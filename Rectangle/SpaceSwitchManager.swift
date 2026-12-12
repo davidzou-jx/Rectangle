@@ -27,15 +27,7 @@ final class SpaceSwitchShortcutPolicy {
 /// Serializes switch-only bursts while keeping one bounded destination per
 /// display. Window moves continue to use the coordinator's stricter entry path.
 final class SpaceSwitchManager: SpaceActionExecuting {
-    private struct Space: Equatable {
-        let id: UInt64
-        let type: Int
-    }
-    private struct Display {
-        let identifier: String
-        let current: UInt64
-        let spaces: [Space]
-    }
+    private typealias Display = ManagedSpaceTopology.Display
     private struct Intent {
         let display: String
         let destination: UInt64
@@ -65,15 +57,15 @@ final class SpaceSwitchManager: SpaceActionExecuting {
     private var pending = [Intent]()
     private var active: Transition?
     private var expectedState = [String: UInt64]()
-    private var expectedLayout = [String: [Space]]()
+    private var expectedLayout = [Display]()
     private var interrupted = false
     private var verifyingGesture = false
-    private var stableSamples = 0
-    private var lastSampleTime: TimeInterval?
+    private var confirmation = SpaceSwitchConfirmation()
     private var deadline: TimeInterval = 0
     private var pollScheduled = false
     private var executionID: UInt64 = 0
     private var missionControlSwitch = false
+    private var relativeSwitchRejected = false
 
     var isSpaceActionInProgress: Bool { operation != nil }
 
@@ -125,7 +117,7 @@ final class SpaceSwitchManager: SpaceActionExecuting {
             neighborAvailable: { direction, screen in
                 guard let raw = topologyProvider(), let display = displayProvider(screen) else { return nil }
                 return ManagedSpaceTopology.hasAdjacentDisplayedSpace(on: display, direction: direction, scope: .all, in: raw)
-            }, coordinator: coordinator,
+            }, settleDelay: 0, coordinator: coordinator,
             currentSpaceProvider: { screen in
                 guard let raw = topologyProvider(), let display = displayProvider(screen) else { return nil }
                 return ManagedSpaceTopology.currentSpace(for: display, in: raw)
@@ -149,18 +141,28 @@ final class SpaceSwitchManager: SpaceActionExecuting {
         let direction = SpaceDirection(switchAction: parameters.action)
         let number = parameters.action.desktopNumber
         guard direction != nil || number != nil else { return false }
-        guard (operation == nil || coordinator.canContinue), !mousePressed(), !interrupted,
-              let raw = topologyProvider(), let displays = Self.parse(raw) else { cancel(); return true }
-        if operation != nil, !owns(displays) { cancel(); return true }
-        let inMissionControl = missionControlActive()
+        guard !interrupted, !mousePressed(), operation == nil || coordinator.canContinue else {
+            cancel()
+            return true
+        }
+        // Queuing changes only the intended destination. Notifications, polls
+        // and handoffs still validate fresh state before another switch runs.
+        let displays: [Display]
+        if operation != nil {
+            displays = expectedLayout
+        } else {
+            guard let fresh = readTopology() else { cancel(); return true }
+            displays = fresh
+        }
         // Only standalone relative navigation gets the overview-specific lease.
-        guard direction != nil || (!inMissionControl && !missionControlSwitch) else { return true }
+        guard direction != nil || !missionControlSwitch else { return true }
 
         let intent: Intent
         if let number {
-            guard let target = ManagedSpaceTopology.desktop(number: number, in: raw) else { return true }
+            guard let target = ManagedSpaceTopology.desktop(number: number, inLayout: displays) else { return true }
+            if operation == nil && target.sourceID == target.destinationID { return true }
             intent = Intent(display: target.displayIdentifier, destination: target.destinationID,
-                            screen: screenProvider(target.displayIdentifier), requiresDirect: true)
+                            screen: nil, requiresDirect: true)
         } else {
             guard let direction, let identifier = displayProvider(parameters.screen),
                   let display = displays.first(where: { $0.identifier == identifier }) else { return true }
@@ -171,21 +173,29 @@ final class SpaceSwitchManager: SpaceActionExecuting {
                 ?? display.current
             guard let index = display.spaces.firstIndex(where: { $0.id == base }) else { cancel(); return true }
             let next = min(max(index + (direction == .next ? 1 : -1), 0), display.spaces.count - 1)
+            guard next != index else { return true }
             intent = Intent(display: identifier, destination: display.spaces[next].id,
-                            screen: parameters.screen ?? screenProvider(identifier), requiresDirect: false)
+                            screen: parameters.screen, requiresDirect: false)
         }
 
         if operation == nil {
+            let inMissionControl = missionControlActive()
+            guard direction != nil || !inMissionControl else { return true }
             let state = Self.state(displays)
             guard let operation = coordinator.beginSwitch(currentState: state, allowingMissionControl: inMissionControl) else { return true }
             self.operation = operation
             missionControlSwitch = inMissionControl
             expectedState = state
-            expectedLayout = Self.layout(displays)
+            expectedLayout = displays
             executionID &+= 1
             // Remains installed after completion to invalidate the short-lived
             // fast path on native gestures, clicks, or unrelated keyboard input.
-            inputMonitor.start { [weak self] in self?.cancel() }
+            inputMonitor.start { [weak self, weak operation] in
+                // The monitor dispatches asynchronously. An old callback must
+                // not cancel a new burst, but still invalidates an idle fast path.
+                guard let self, self.operation == nil || self.operation === operation else { return }
+                self.cancel()
+            }
         }
         if let index = pending.firstIndex(where: { $0.display == intent.display }) {
             pending[index] = intent
@@ -196,23 +206,26 @@ final class SpaceSwitchManager: SpaceActionExecuting {
         return true
     }
 
-    private func advance() {
+    private func advance(using verifiedDisplays: [Display]? = nil) {
         guard let operation, !interrupted, coordinator.canContinue,
-              let displays = readTopology(), owns(displays) else { finish(verified: false); return }
+              let displays = verifiedDisplays ?? readTopology(), owns(displays) else { finish(verified: false); return }
         guard !pending.isEmpty else { finish(verified: true); return }
         let intent = pending.removeFirst()
         guard let display = displays.first(where: { $0.identifier == intent.display }),
               let sourceIndex = display.spaces.firstIndex(where: { $0.id == display.current }),
               let destinationIndex = display.spaces.firstIndex(where: { $0.id == intent.destination })
         else { finish(verified: false); return }
-        if sourceIndex == destinationIndex { advance(); return }
+        if sourceIndex == destinationIndex { advance(using: displays); return }
         let directAvailable = activation.isAvailable
         if intent.requiresDirect && !directAvailable { NSSound.beep(); finish(verified: false); return }
         // Dock owns Mission Control navigation. Numbered desktop commands still
         // leave full screen one step at a time.
-        let useDirect = !missionControlSwitch && directAvailable
-            && (!intent.requiresDirect || (display.spaces[sourceIndex].type == 0
-                && display.spaces[destinationIndex].type == 0))
+        let useDirect: Bool
+        if intent.requiresDirect {
+            useDirect = display.spaces[sourceIndex].type == 0 && display.spaces[destinationIndex].type == 0
+        } else {
+            useDirect = !missionControlSwitch && directAvailable && !relativeSwitchRejected
+        }
         let stepIndex = useDirect ? destinationIndex
             : sourceIndex + (destinationIndex > sourceIndex ? 1 : -1)
         let target = ManagedDisplaySpaceSwitch(sourceID: display.current, destinationID: display.spaces[stepIndex].id,
@@ -224,22 +237,39 @@ final class SpaceSwitchManager: SpaceActionExecuting {
             directSwitcher.switchSpace(to: target, continuing: operation, ownershipIsValid: { [weak self] in
                 guard let self, let displays = self.readTopology() else { return false }
                 return self.owns(displays)
-            }) { [weak self] success in
+            }) { [weak self] outcome in
                 guard let self, self.executionID == id else { return }
-                self.completed(success: success)
+                if outcome == .rejected {
+                    // Only an unsubmitted relative switch is safe to retry.
+                    // Clear active so advance() requires the original source
+                    // on every display before taking the first gesture step.
+                    guard !intent.requiresDirect else {
+                        NSSound.beep()
+                        self.finish(verified: false)
+                        return
+                    }
+                    self.relativeSwitchRejected = true
+                    self.active = nil
+                    self.pending.insert(intent, at: 0)
+                    self.advance()
+                    return
+                }
+                self.completed(success: outcome == .verified)
             }
         } else {
-            // Capture the display at request time, even if the pointer changes
-            // displays while an earlier request is still in flight.
-            guard let screen = intent.screen else { finish(verified: false); return }
+            // Resolve the captured display only when a gesture needs a screen.
+            guard let screen = intent.screen ?? screenProvider(intent.display),
+                  displayProvider(screen) == intent.display else {
+                finish(verified: false)
+                return
+            }
             let action: WindowAction = destinationIndex > sourceIndex ? .switchNextSpace : .switchPrevSpace
             gestureSwitcher.switchSpace(parameters: ExecutionParameters(action, screen: screen),
-                                        destinationID: target.destinationID, continuing: operation) { [weak self] success in
+                                        target: target, continuing: operation) { [weak self] success in
                 guard let self, self.executionID == id else { return }
                 guard success, !self.interrupted else { self.finish(verified: false); return }
                 self.verifyingGesture = true
-                self.stableSamples = 0
-                self.lastSampleTime = nil
+                self.confirmation = SpaceSwitchConfirmation()
                 self.deadline = self.clock() + 1.5
                 self.confirmGesture()
             }
@@ -256,22 +286,19 @@ final class SpaceSwitchManager: SpaceActionExecuting {
         // fallback with stable exact-ID checks; never relax direct verification.
         // Mission Control can expose windows from other desktops; its Dock gesture
         // is confirmed by the selected Space ID, not the direct-API visibility test.
-        if Self.state(displays)[active.target.displayIdentifier] == active.target.destinationID,
-           missionControlSwitch || activation.destinationIsVisible(active.target) != false {
-            if lastSampleTime.map({ now - $0 >= 0.01 - 0.000001 }) ?? true {
-                stableSamples += 1
-                lastSampleTime = now
-            }
-        } else {
-            stableSamples = 0
-            lastSampleTime = nil
+        let current = displays.first { $0.identifier == active.target.displayIdentifier }?.current
+        if current != active.target.destinationID {
+            confirmation.record(visible: false, at: now)
+        } else if confirmation.canSample(at: now) {
+            let visible = missionControlSwitch || activation.destinationIsVisible(active.target) != false
+            confirmation.record(visible: visible, at: now)
         }
-        if stableSamples >= 3 { completed(success: true); return }
+        if confirmation.verified { completed(success: true); return }
         if now >= deadline { completed(success: false); return }
         guard !pollScheduled else { return }
         pollScheduled = true
         let id = executionID
-        scheduler(0.01) { [weak self] in
+        scheduler(confirmation.nextDelay(at: clock())) { [weak self] in
             guard let self, self.executionID == id, self.verifyingGesture else { return }
             self.pollScheduled = false
             self.confirmGesture()
@@ -284,11 +311,12 @@ final class SpaceSwitchManager: SpaceActionExecuting {
             finish(verified: false); return
         }
         expectedState[active.target.displayIdentifier] = active.target.destinationID
+        expectedLayout = displays
         self.active = nil
         verifyingGesture = false
         pollScheduled = false
         executionID &+= 1
-        advance()
+        advance(using: displays)
     }
 
     private func cancel() {
@@ -305,13 +333,14 @@ final class SpaceSwitchManager: SpaceActionExecuting {
     }
 
     private func finish(verified: Bool) {
-        if verified, let operation, let displays = readTopology(), owns(displays) {
-            coordinator.verifiedSwitch(operation, currentState: Self.state(displays))
+        if verified, let operation {
+            coordinator.verifiedSwitch(operation, currentState: expectedState)
         } else {
             coordinator.invalidateVerifiedSwitch()
         }
         operation = nil
         missionControlSwitch = false
+        relativeSwitchRejected = false
         pending.removeAll()
         active = nil
         interrupted = false
@@ -321,7 +350,10 @@ final class SpaceSwitchManager: SpaceActionExecuting {
     }
 
     private func owns(_ displays: [Display]) -> Bool {
-        guard Self.layout(displays) == expectedLayout else { return false }
+        // Display order determines desktop numbers across screens.
+        guard displays.elementsEqual(expectedLayout, by: {
+            $0.identifier == $1.identifier && $0.spaces == $1.spaces
+        }) else { return false }
         return displays.allSatisfy { display in
             if let active, active.target.displayIdentifier == display.identifier {
                 return display.current == active.target.sourceID || display.current == active.target.destinationID
@@ -330,35 +362,9 @@ final class SpaceSwitchManager: SpaceActionExecuting {
         }
     }
 
-    private func readTopology() -> [Display]? { topologyProvider().flatMap(Self.parse) }
+    private func readTopology() -> [Display]? { topologyProvider().flatMap(ManagedSpaceTopology.parse) }
     private static func state(_ displays: [Display]) -> [String: UInt64] {
         Dictionary(uniqueKeysWithValues: displays.map { ($0.identifier, $0.current) })
-    }
-    private static func layout(_ displays: [Display]) -> [String: [Space]] {
-        Dictionary(uniqueKeysWithValues: displays.map { ($0.identifier, $0.spaces) })
-    }
-
-    private static func parse(_ raw: [[String: Any]]) -> [Display]? {
-        guard ManagedSpaceTopology.isValid(raw) else { return nil }
-        var displays = [Display]()
-        var identifiers = Set<String>()
-        for entry in raw {
-            guard let identifier = entry["Display Identifier"] as? String, !identifier.isEmpty,
-                  identifiers.insert(identifier).inserted,
-                  let current = entry["Current Space"] as? [String: Any],
-                  let currentID = (current["id64"] as? NSNumber)?.uint64Value,
-                  let entries = entry["Spaces"] as? [[String: Any]], !entries.isEmpty else { return nil }
-            var spaces = [Space]()
-            var ids = Set<UInt64>()
-            for entry in entries {
-                guard let id = (entry["id64"] as? NSNumber)?.uint64Value, id != 0,
-                      ids.insert(id).inserted, let type = (entry["type"] as? NSNumber)?.intValue else { return nil }
-                spaces.append(Space(id: id, type: type))
-            }
-            guard ids.contains(currentID) else { return nil }
-            displays.append(Display(identifier: identifier, current: currentID, spaces: spaces))
-        }
-        return displays.isEmpty ? nil : displays
     }
 
     deinit {
