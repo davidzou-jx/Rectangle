@@ -1454,6 +1454,11 @@ class SpaceSwitchManagerTests: XCTestCase {
         var available = true
         var visible: Bool? = true
         var accepts = true
+        var onRejection: (() -> Void)?
+        var topologyReads = 0
+        var screenLookups = 0
+        var visibilityReads = 0
+        var visibilityCost: TimeInterval = 0
         var updateImmediately = true
         var notifyOnActivation = false
         var calls = [ManagedDisplaySpaceSwitch]()
@@ -1474,9 +1479,15 @@ class SpaceSwitchManagerTests: XCTestCase {
         }
         func makeManager() -> SpaceSwitchManager {
             SpaceSwitchManager(activation: activation, coordinator: coordinator,
-                               topologyProvider: { [unowned self] in self.raw },
+                               topologyProvider: { [unowned self] in
+                                   self.topologyReads += 1
+                                   return self.raw
+                               },
                                displayProvider: { [unowned self] _ in self.selectedDisplay },
-                               screenProvider: { [unowned self] _ in self.screen },
+                               screenProvider: { [unowned self] _ in
+                                   self.screenLookups += 1
+                                   return self.screen
+                               },
                                scheduler: scheduler.schedule, clock: { [unowned self] in self.scheduler.now },
                                accessibilityAuthorized: { [unowned self] in self.authorized },
                                mousePressed: { [unowned self] in self.mousePressed },
@@ -1492,10 +1503,15 @@ class SpaceSwitchManagerTests: XCTestCase {
         var isAvailable: Bool { fixture.available }
         func desktop(number: Int) -> ManagedDisplaySpaceSwitch? { ManagedSpaceTopology.desktop(number: number, in: fixture.raw) }
         func currentSpace(on displayIdentifier: String) -> UInt64? { fixture.current[displayIdentifier] }
-        func destinationIsVisible(_ target: ManagedDisplaySpaceSwitch) -> Bool? { fixture.visible }
+        func destinationIsVisible(_ target: ManagedDisplaySpaceSwitch) -> Bool? {
+            fixture.visibilityReads += 1
+            fixture.scheduler.now += fixture.visibilityCost
+            return fixture.visible
+        }
         func activate(_ target: ManagedDisplaySpaceSwitch) -> Bool {
             fixture.calls.append(target)
             if fixture.accepts && fixture.updateImmediately { fixture.current[target.displayIdentifier] = target.destinationID }
+            if !fixture.accepts { fixture.onRejection?() }
             if fixture.notifyOnActivation { fixture.notify() }
             return fixture.accepts
         }
@@ -1529,14 +1545,29 @@ class SpaceSwitchManagerTests: XCTestCase {
     func testRapidRelativePressesCoalesceToOneBoundedDestination() {
         let f = Fixture(), manager = f.makeManager()
         press(manager)
+        let reads = f.topologyReads
         for _ in 0..<100 { press(manager) }
+        XCTAssertEqual(f.topologyReads - reads, 0)
+        XCTAssertEqual(f.screenLookups, 0)
         XCTAssertEqual(f.calls.map(\.destinationID), [20])
         XCTAssertNil(f.coordinator.begin())
         f.scheduler.drain()
         XCTAssertEqual(f.calls.map(\.destinationID), [20, 30])
         XCTAssertFalse(manager.isSpaceActionInProgress)
         XCTAssertTrue(f.phases.isEmpty)
-        XCTAssertEqual(f.scheduler.now - 1, 0.06, accuracy: 0.000001)
+        XCTAssertEqual(f.scheduler.now - 1, 0.04, accuracy: 0.000001)
+        XCTAssertEqual(f.visibilityReads, 6)
+    }
+
+    func testVisibilityReadsCountTowardSampleSpacing() {
+        let f = Fixture(), manager = f.makeManager()
+        f.visibilityCost = 0.004
+        press(manager, .switchSpaceTwo)
+        press(manager, .switchSpaceThree)
+        f.scheduler.drain()
+        XCTAssertEqual(f.calls.map(\.destinationID), [20, 30])
+        XCTAssertEqual(f.visibilityReads, 6)
+        XCTAssertEqual(f.scheduler.now - 1, 0.048, accuracy: 0.000001)
     }
 
     func testBoundaryIsClampedForEachPressBeforeReversal() {
@@ -1577,8 +1608,11 @@ class SpaceSwitchManagerTests: XCTestCase {
     func testLatestNumberedRequestReplacesPendingDestination() {
         let f = Fixture(), manager = f.makeManager()
         press(manager, .switchSpaceTwo)
-        press(manager, .switchSpaceThree)
+        let reads = f.topologyReads
+        for _ in 0..<100 { press(manager, .switchSpaceThree) }
         press(manager, .switchSpaceOne)
+        XCTAssertEqual(f.topologyReads - reads, 0)
+        XCTAssertEqual(f.screenLookups, 0)
         f.scheduler.drain()
         XCTAssertEqual(f.calls.map(\.destinationID), [20, 10])
     }
@@ -1593,6 +1627,29 @@ class SpaceSwitchManagerTests: XCTestCase {
         f.scheduler.drain()
         XCTAssertEqual(f.calls.map(\.displayIdentifier), ["A", "B", "A"])
         XCTAssertEqual(f.calls.map(\.destinationID), [20, 100, 30])
+    }
+
+    func testPressDuringSecondDisplaySwitchAdvancesFromLastVerifiedSpace() {
+        let f = Fixture(), manager = f.makeManager()
+        press(manager)
+        f.selectedDisplay = "B"
+        press(manager)
+        for _ in 0..<10 where f.calls.count < 2 { f.scheduler.next() }
+        XCTAssertEqual(f.calls.map(\.destinationID), [20, 100])
+        f.selectedDisplay = "A"
+        press(manager)
+        f.scheduler.drain()
+        XCTAssertEqual(f.calls.map(\.destinationID), [20, 100, 30])
+    }
+
+    func testQueuedPressCannotUseStaleLayoutAfterSilentSpaceReorder() {
+        let f = Fixture(), manager = f.makeManager()
+        press(manager)
+        f.order[0].1.swapAt(0, 2)
+        press(manager, .switchSpaceThree)
+        f.scheduler.drain()
+        XCTAssertEqual(f.calls.map(\.destinationID), [20])
+        XCTAssertFalse(f.coordinator.isOperationInProgress)
     }
 
     func testVerifiedSwitchesAndQueuedHandoffsAvoidOwnNotificationCooldown() {
@@ -1681,6 +1738,16 @@ class SpaceSwitchManagerTests: XCTestCase {
         f.current["A"] = 30
         f.scheduler.drain()
         XCTAssertEqual(f.calls.count, 1)
+        XCTAssertFalse(manager.isSpaceActionInProgress)
+    }
+
+    func testDisplayReorderingCancelsQueuedNumberedDestination() {
+        let f = Fixture(), manager = f.makeManager()
+        press(manager)
+        press(manager, .switchSpaceFive)
+        f.order.reverse()
+        f.scheduler.drain()
+        XCTAssertEqual(f.calls.map(\.destinationID), [20])
         XCTAssertFalse(manager.isSpaceActionInProgress)
     }
 
@@ -1851,6 +1918,64 @@ class SpaceSwitchManagerTests: XCTestCase {
         XCTAssertTrue(f.calls.isEmpty)
         XCTAssertEqual(f.phases, [.began, .changed, .ended, .began, .changed, .ended])
         XCTAssertEqual(f.current["A"], 30)
+        XCTAssertEqual(f.scheduler.now - 1, 0.08, accuracy: 0.000001)
+        XCTAssertEqual(f.visibilityReads, 6)
+        XCTAssertFalse(manager.isSpaceActionInProgress)
+    }
+
+    func testRejectedRelativeSubmissionUsesVerifiedGesturesForTheRemainingDistance() throws {
+        let f = Fixture()
+        f.screen = try cursorScreen()
+        f.order[0].1.append((40, 0))
+        let manager = f.makeManager()
+        press(manager)
+        press(manager)
+        press(manager)
+        f.accepts = false // The coalesced jump from 20 to 40 cannot be submitted.
+        f.scheduler.drain()
+        XCTAssertEqual(f.calls.map(\.destinationID), [20, 40])
+        XCTAssertEqual(f.phases, [.began, .changed, .ended, .began, .changed, .ended])
+        XCTAssertEqual(f.current["A"], 40)
+        XCTAssertFalse(manager.isSpaceActionInProgress)
+    }
+
+    func testRejectedSwitchDoesNotSwipeAfterLosingTheSourceOrForNumberedCommands() throws {
+        for numbered in [true, false] {
+            let f = Fixture()
+            f.screen = try cursorScreen()
+            f.accepts = false
+            if !numbered { f.onRejection = { [unowned f] in f.current["A"] = 20 } }
+            let manager = f.makeManager()
+            press(manager, numbered ? .switchSpaceThree : .switchNextSpace)
+            f.scheduler.drain()
+            XCTAssertEqual(f.calls.count, 1)
+            XCTAssertTrue(f.phases.isEmpty)
+            XCTAssertFalse(manager.isSpaceActionInProgress)
+        }
+    }
+
+    func testRejectedRelativeSwitchDoesNotSwipeOnARemappedScreen() throws {
+        let f = Fixture()
+        f.screen = try cursorScreen()
+        f.accepts = false
+        f.onRejection = { [unowned f] in f.selectedDisplay = "B" }
+        let manager = f.makeManager()
+        press(manager)
+        f.scheduler.drain()
+        XCTAssertTrue(f.phases.isEmpty)
+        XCTAssertFalse(manager.isSpaceActionInProgress)
+    }
+
+    func testAcceptedButUnconfirmedSubmissionNeverTriggersAGestureRetry() throws {
+        let f = Fixture()
+        f.screen = try cursorScreen()
+        f.updateImmediately = false
+        let manager = f.makeManager()
+        press(manager)
+        press(manager)
+        f.scheduler.drain()
+        XCTAssertEqual(f.calls.count, 1)
+        XCTAssertTrue(f.phases.isEmpty)
         XCTAssertFalse(manager.isSpaceActionInProgress)
     }
 
@@ -1920,8 +2045,9 @@ class SpaceSwitchManagerTests: XCTestCase {
         XCTAssertTrue(manager.isSpaceActionInProgress)
         f.scheduler.next()
         XCTAssertTrue(manager.isSpaceActionInProgress)
-        f.scheduler.next()
+        f.scheduler.drain()
         XCTAssertFalse(manager.isSpaceActionInProgress)
+        XCTAssertEqual(f.visibilityReads, 3)
         XCTAssertEqual(f.scheduler.now - 1, 0.02, accuracy: 0.000001)
     }
 
@@ -1942,6 +2068,46 @@ class SpaceSwitchManagerTests: XCTestCase {
         f.scheduler.drain()
         XCTAssertEqual(f.calls.count, 2) // Pending intent was dropped after recovery.
         XCTAssertFalse(manager.isSpaceActionInProgress)
+    }
+
+    func testUnknownVisibilityNeitherRollsBackNorAdvancesTheQueue() {
+        let f = Fixture(), manager = f.makeManager()
+        f.visible = nil
+        press(manager, .switchSpaceTwo)
+        press(manager, .switchSpaceThree)
+        f.scheduler.drain()
+        XCTAssertEqual(f.calls.map(\.destinationID), [20])
+        XCTAssertFalse(f.coordinator.isOperationInProgress)
+    }
+
+    func testLateVisibleDestinationGetsTimeToFinishVerificationBeforeHandoff() {
+        let f = Fixture(), manager = f.makeManager()
+        f.visible = false
+        press(manager)
+        press(manager)
+        f.scheduler.next()
+        f.scheduler.now += 1.5
+        f.visible = true
+        f.notify()
+        XCTAssertEqual(f.calls.map(\.destinationID), [20])
+        XCTAssertTrue(f.coordinator.isOperationInProgress)
+        f.scheduler.drain()
+        XCTAssertEqual(f.calls.map(\.destinationID), [20, 30])
+        XCTAssertFalse(f.coordinator.isOperationInProgress)
+    }
+
+    func testDelayedInputFromAPreviousBurstDoesNotCancelNewIntent() throws {
+        let f = Fixture(), manager = f.makeManager()
+        press(manager)
+        let oldInput = try XCTUnwrap(f.input.handler)
+        let oldDirectInput = try XCTUnwrap(f.directInput.handler)
+        f.scheduler.drain()
+        press(manager)
+        press(manager, .switchPrevSpace)
+        oldInput()
+        oldDirectInput()
+        f.scheduler.drain()
+        XCTAssertEqual(f.calls.map(\.destinationID), [20, 30, 20])
     }
 
     func testStalePollCannotCompleteANewerBurst() {

@@ -204,21 +204,21 @@ final class SpaceSwitcher: DisplaySpaceSwitching {
                  continuing operation: SpaceOperationCoordinator.Operation?,
                  beforeSwitch: (() -> Void)?) -> Bool {
         start(parameters: parameters, continuing: operation, beforeSwitch: beforeSwitch,
-              destinationID: nil, completion: nil)
+              target: nil, completion: nil)
     }
 
     /// The burst controller resolves the exact adjacent destination before
     /// posting a gesture. A different Space change must not advance its queue.
-    func switchSpace(parameters: ExecutionParameters, destinationID: UInt64,
+    func switchSpace(parameters: ExecutionParameters, target: ManagedDisplaySpaceSwitch,
                      continuing operation: SpaceOperationCoordinator.Operation,
                      completion: @escaping (Bool) -> Void) {
         _ = start(parameters: parameters, continuing: operation, beforeSwitch: nil,
-                  destinationID: destinationID, completion: completion)
+                  target: target, completion: completion)
     }
 
     private func start(parameters: ExecutionParameters,
                        continuing operation: SpaceOperationCoordinator.Operation?,
-                       beforeSwitch: (() -> Void)?, destinationID: UInt64?,
+                       beforeSwitch: (() -> Void)?, target: ManagedDisplaySpaceSwitch?,
                        completion: ((Bool) -> Void)?) -> Bool {
         // Preflight failures also complete resolved requests synchronously.
         var started = false
@@ -250,7 +250,8 @@ final class SpaceSwitcher: DisplaySpaceSwitching {
             Logger.log("Accessibility permission is required to switch Spaces")
             return true
         }
-        guard let initialSpaceID = currentSpaceProvider(targetScreen) else {
+        guard let initialSpaceID = currentSpaceProvider(targetScreen),
+              target == nil || target?.sourceID == initialSpaceID else {
             Logger.log("Ignoring Space switch: unable to confirm the currently displayed Space")
             return true
         }
@@ -287,7 +288,7 @@ final class SpaceSwitcher: DisplaySpaceSwitching {
         self.operation = operation
         self.initialSpaceID = initialSpaceID
         self.beforeSwitch = beforeSwitch
-        self.expectedDestination = destinationID
+        self.expectedDestination = target?.destinationID
         self.completion = completion
         confirmationScreen = targetScreen
         confirmationScheduled = false
@@ -319,6 +320,12 @@ final class SpaceSwitcher: DisplaySpaceSwitching {
         }
 
         let phase = SpaceGesturePhase.allCases[index]
+        // The display may have switched during preparation or cursor targeting.
+        // A relative swipe would then advance from the wrong Space.
+        if phase == .began, expectedDestination != nil, currentSpaceProvider(screen) != initialSpaceID {
+            finish(executionID: executionID)
+            return
+        }
         if phase == .ended {
             // The final velocity commits the instant Dock swipe. Submit a
             // followed window's transfer immediately beside that event, after

@@ -8,7 +8,7 @@ enum StatusItemIconLayout {
     static let bottomMargin: CGFloat = 0
     static let horizontalMargin: CGFloat = 1
     static let minimumWidth: CGFloat = 30
-    static let rectangleScale: CGFloat = 1.10
+    static let rectangleScale: CGFloat = 1.20
     static let maximumBadgeWidth: CGFloat = 24
 }
 

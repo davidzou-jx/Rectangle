@@ -198,3 +198,30 @@ held keys, display changes, and native full-screen behavior remains necessary.
 Verification: `xcodebuild test` completed successfully with 599 tests, including
 regressions for reentrant recovery notifications and external changes at the
 confirmation deadline. The final tracked diff passed `git diff --check`.
+
+## Follow-up on repeated presses
+
+While a switch is in flight, each press updates its destination using the
+burst's validated Space order. Relative presses still identify the display
+under the pointer each time. The manager resolves an NSScreen only for a
+gesture and checks the layout and displayed Space IDs again before handing off
+to the next switch. A change in display order also invalidates queued desktop
+numbers. Relative commands now prefer direct activation even for native
+full-screen Spaces.
+
+The first confirmation runs on the next main-queue turn unless a notification
+already started verification. Both switch paths retain three samples at least
+10 ms apart, measured from the start of each visibility check. Notifications
+that arrive too soon for another positive sample skip the window scan.
+
+The following results use the injected scheduler and simulated WindowServer in
+`SpaceSwitchManagerTests`. They measure scheduling and query counts, not live
+Dock latency.
+
+| Scenario | Before | After |
+| --- | ---: | ---: |
+| Extra layout reads for 100 relative presses during a switch | 100 | 0 |
+| Visibility scans for 30 simultaneous notifications on arrival | 32 | 3 |
+| Two direct switches with immediate arrival and no notifications | 60 ms | 40 ms |
+| Same pair with a simulated 4 ms per visibility scan | 84 ms | 48 ms |
+| Two direct switches with immediate arrival notifications | 40 ms | 40 ms |

@@ -2584,10 +2584,12 @@ class SpaceSwitcherTests: XCTestCase {
         private(set) var directions = [SpaceDirection]()
         private(set) var phases = [SpaceGesturePhase]()
         private(set) var discardCount = 0
+        var onPrepare: (() -> Void)?
         var onPost: ((SpaceGesturePhase) -> Void)?
 
         func prepare(direction: SpaceDirection) -> Bool {
             directions.append(direction)
+            onPrepare?()
             return prepareResult
         }
 
@@ -2640,6 +2642,27 @@ class SpaceSwitcherTests: XCTestCase {
                       coordinator: coordinator, currentSpaceProvider: currentSpace ?? { _ in poster.currentSpaceID },
                       leftMouseButtonPressed: mousePressed, physicalInputMonitor: input, clock: { scheduler.now },
                       workspaceNotificationCenter: NotificationCenter())
+    }
+
+    func testResolvedGestureRequiresItsSourceThroughPreparation() throws {
+        for changeDuringPreparation in [true, false] {
+            let poster = PosterSpy(), scheduler = SchedulerSpy()
+            let coordinator = SpaceOperationCoordinator(environmentIsSafe: { true }, workspaceNotificationCenter: NotificationCenter())
+            let switcher = makeSwitcher(poster: poster, scheduler: scheduler, coordinator: coordinator)
+            let operation = try XCTUnwrap(coordinator.begin())
+            let target = ManagedDisplaySpaceSwitch(sourceID: 57, destinationID: 58, displayIdentifier: "A")
+            if changeDuringPreparation {
+                poster.onPrepare = { [unowned poster] in poster.currentSpaceID = 58 }
+            } else {
+                poster.currentSpaceID = 58
+            }
+            var result: Bool?
+            switcher.switchSpace(parameters: ExecutionParameters(.switchNextSpace),
+                                 target: target, continuing: operation) { result = $0 }
+            XCTAssertEqual(result, false)
+            XCTAssertTrue(poster.phases.isEmpty)
+            XCTAssertFalse(switcher.isSpaceActionInProgress)
+        }
     }
 
     func testFollowedTransferRunsImmediatelyBeforeTheCommittingGesturePhase() {
